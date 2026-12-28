@@ -17,7 +17,7 @@ use base_db::{
     Compilation, CompiledDir, Dependency, DependencyTarget, JdkInfo, LibraryData, LibraryId,
     ModuleData, ModuleId, PathFilter, Scope, SourceRoot, SourceRootKind,
 };
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 use serde::{Deserialize, Serialize};
 
 const INIT_SCRIPT: &str = r#"
@@ -180,6 +180,12 @@ class JavaAnalyzerDirs {
         File file = new File(s)
         (file.isAbsolute() ? file : new File(base, s)).toPath().normalize().toString()
     }
+    // Another project may have made the set: its relative paths start there
+    static File baseDir(Object set) {
+        Object factory = raw(set, SOURCE_DIRS, 'fileCollectionFactory')
+        Object resolver = raw(factory, 'org.gradle.api.internal.file.DefaultFileCollectionFactory', 'fileResolver')
+        (File) raw(resolver, 'org.gradle.api.internal.file.BaseDirFileResolver', 'baseDir')
+    }
     static boolean isPath(Object o) {
         try {
             path(o, null)
@@ -230,7 +236,9 @@ class JavaAnalyzerDirs {
         for (Object o : items(raw(task, SOURCE_TASK, 'sourceFiles'))) {
             List declared = [o]
             List patterns = [taskFilter]
-            if (o.is(javaSet)) {
+            // Also a set of the build's own: the protobuf plugin 0.8 gives javac its output that way
+            boolean otherSet = !o.is(javaSet) && isExactly(o, SOURCE_DIRS)
+            if (o.is(javaSet) || otherSet) {
                 declared = items(raw(o, SOURCE_DIRS, 'source'))
                 patterns = [raw(o, SOURCE_DIRS, 'patterns'), raw(o, SOURCE_DIRS, 'filter'), taskFilter]
             } else if (isExactly(o, TREE)) {
@@ -243,7 +251,7 @@ class JavaAnalyzerDirs {
             for (Object dir : declared) {
                 try {
                     Map entry = [:]
-                    entry.put('path', path(dir, projectDir))
+                    entry.put('path', path(dir, otherSet ? baseDir(o) : projectDir))
                     List<Integer> indexes = []
                     for (Object p : patterns) indexes.add(filterIndex(filters, known, p))
                     entry.put('filters', indexes)
@@ -591,6 +599,8 @@ pub struct GradleImport {
     pub coordinates: Vec<(ModuleId, String, String)>,
     /// 解析不到的依赖
     pub unresolved: Vec<crate::UnresolvedDep>,
+    /// 只有编译任务知道的目录。所有工程合并之后才知道它们有没有主，见 `load_and_merge`
+    pub task_roots: Vec<(ModuleId, SourceRoot)>,
 }
 
 const BUILD_FILE_NAMES: &[&str] = &[
@@ -1466,17 +1476,20 @@ fn test_output(project: &GradleProject, entry: &Path) -> TestOutput {
 }
 
 fn compilation(
-    projects: &[GradleProject],
+    all_output_dirs: &FxHashSet<&PathBuf>,
+    library_ids: &FxHashMap<PathBuf, LibraryId>,
     project: &GradleProject,
     set: &GradleSourceSet,
 ) -> Compilation {
-    let is_jar =
-        |entry: &Path| entry.extension().is_some_and(|ext| ext == "jar") && !entry.is_dir();
+    let is_jar = |entry: &Path| {
+        entry.extension().is_some_and(|ext| ext == "jar")
+            && (library_ids.contains_key(entry) || !entry.is_dir())
+    };
     // 自己构建目录里的 jar 不进依赖，不知道里面有哪些类
     if set
         .classpath
         .iter()
-        .any(|entry| is_jar(entry) && entry.starts_with(&project.build_dir))
+        .any(|entry| entry.starts_with(&project.build_dir) && is_jar(entry))
     {
         return Compilation::default();
     }
@@ -1495,19 +1508,38 @@ fn compilation(
             filters: dir_filters.collect::<Option<_>>()?,
         })
     });
-    let is_output = |entry: &PathBuf| {
-        let mut sets = projects.iter().flat_map(|project| &project.source_sets);
-        sets.any(|set| set.output_dirs.contains(entry))
-    };
     let class_dirs = set.classpath.iter();
     Compilation {
         sources: sources.collect(),
         class_dirs: class_dirs
-            .filter(|entry| !is_jar(entry) && !is_output(entry))
+            .filter(|entry| !is_jar(entry) && !all_output_dirs.contains(entry))
             .cloned()
             .collect(),
         ..Compilation::default()
     }
+}
+
+/// 只交给编译任务、没有加进源码集的目录。任务完整编译源码集现有的每个目录时才算：这时里面的类
+/// 不会和源码集的重复，否则 javac 会报错；不然它可能是替换其中一部分的副本。
+fn task_source_dirs(set: &GradleSourceSet) -> Vec<&PathBuf> {
+    // 只编译一部分文件的目录不算，其余的文件会被当成源码
+    let whole = |dir: &&GradleCompiledDir| {
+        let mut filters = dir.filters.iter().map(|idx| set.filters.get(*idx));
+        filters.all(|filter| {
+            filter.is_some_and(|GradleFilter { includes, excludes }| {
+                excludes.is_empty()
+                    && (includes.is_empty() || includes.iter().any(|p| p == "**/*.java"))
+            })
+        })
+    };
+    let dirs = set.compiled_dirs.iter().filter(whole);
+    let dirs: Vec<&PathBuf> = dirs.map(|dir| &dir.path).collect();
+    let mut own = set.src_dirs.iter().filter(|dir| dir.is_dir());
+    if !own.all(|dir| dirs.contains(&dir)) {
+        return Vec::new();
+    }
+    let other = dirs.into_iter().filter(|dir| !set.src_dirs.contains(dir));
+    other.filter(|dir| dir.is_dir()).collect()
 }
 
 fn convert(projects: Vec<GradleProject>) -> GradleImport {
@@ -1516,14 +1548,15 @@ fn convert(projects: Vec<GradleProject>) -> GradleImport {
 
     // 先排好模块下标，classpath 里指向别的子工程产物的条目要转成模块依赖
     let project_ids: Vec<ModuleId> = (0..projects.len()).map(|i| ModuleId(i as u32)).collect();
-    let owner_of = |path: &Path| -> Option<ModuleId> {
-        projects
-            .iter()
-            .zip(&project_ids)
-            .filter(|(p, _)| path.starts_with(&p.build_dir))
-            .max_by_key(|(p, _)| p.build_dir.components().count())
-            .map(|(_, id)| *id)
+    let owners = projects.iter().zip(&project_ids);
+    let build_dirs: FxHashMap<&Path, ModuleId> =
+        owners.map(|(p, id)| (p.build_dir.as_path(), *id)).collect();
+    let owner_of = |path: &Path| {
+        path.ancestors()
+            .find_map(|dir| build_dirs.get(dir).copied())
     };
+    let sets = projects.iter().flat_map(|project| &project.source_sets);
+    let all_output_dirs: FxHashSet<&PathBuf> = sets.flat_map(|set| &set.output_dirs).collect();
 
     for (idx, project) in projects.iter().enumerate() {
         let mut source_roots = Vec::new();
@@ -1546,19 +1579,18 @@ fn convert(projects: Vec<GradleProject>) -> GradleImport {
                     });
                 }
             }
-            for dir in &set.src_dirs {
-                if dir.is_dir() {
-                    let generated = dir.starts_with(&project.build_dir);
-                    source_roots.push(SourceRoot {
-                        path: dir.clone(),
-                        kind: if generated {
-                            SourceRootKind::Generated
-                        } else {
-                            kind
-                        },
-                    });
-                }
-            }
+            let root = |dir: &PathBuf| SourceRoot {
+                path: dir.clone(),
+                kind: if dir.starts_with(&project.build_dir) {
+                    SourceRootKind::Generated
+                } else {
+                    kind
+                },
+            };
+            source_roots.extend(set.src_dirs.iter().filter(|dir| dir.is_dir()).map(root));
+            let dirs = task_source_dirs(set).into_iter();
+            let roots = dirs.map(|dir| (project_ids[idx], root(dir)));
+            import.task_roots.extend(roots);
             let scope = if is_test { Scope::Test } else { Scope::Compile };
             for entry in &set.classpath {
                 // 本工程自己的输出目录（test 依赖 main）不算依赖
@@ -1581,7 +1613,7 @@ fn convert(projects: Vec<GradleProject>) -> GradleImport {
                         ],
                     },
                     None => {
-                        if !entry.is_file() {
+                        if !library_ids.contains_key(entry) && !entry.is_file() {
                             continue;
                         }
                         let id = *library_ids.entry(entry.clone()).or_insert_with(|| {
@@ -1677,7 +1709,7 @@ fn convert(projects: Vec<GradleProject>) -> GradleImport {
         }
         let mut compilations = ["main", "test"].map(|name| {
             let set = project.source_sets.iter().find(|set| set.name == name);
-            set.map(|set| compilation(&projects, project, set))
+            set.map(|set| compilation(&all_output_dirs, &library_ids, project, set))
                 .unwrap_or_default()
         });
         let [main, _] = &mut compilations;
@@ -2288,6 +2320,26 @@ mkdir -p "$out" && echo '{"path":":"}' > "$out/root.json"
             ),
             ("disabled", "source '../old/src/main/java'; enabled = false"),
             (
+                "task-set",
+                "def set = objects.sourceDirectorySet('proto', 'proto'); \
+                 set.srcDir(file('../old/src/main/java')); source set",
+            ),
+            (
+                "task-set-include",
+                "def set = objects.sourceDirectorySet('proto', 'proto'); \
+                 set.srcDir(file('../old/src/main/java')); source set.include('**/*.java', '**/*.kt')",
+            ),
+            (
+                "root-set",
+                "def set = rootProject.objects.sourceDirectorySet('proto', 'proto'); \
+                 set.srcDir('old/src/main/java'); source set",
+            ),
+            (
+                "lazy-task-set",
+                "def set = objects.sourceDirectorySet('proto', 'proto'); \
+                 set.srcDir(provider { lazy() }); source set",
+            ),
+            (
                 "configuration",
                 "}; configurations { probe }; configurations.probe.incoming.beforeResolve { lazy() }; \
                  compileJava { source configurations.probe",
@@ -2418,6 +2470,7 @@ mkdir -p "$out" && echo '{"path":":"}' > "$out/root.json"
             ("convention", 0),
             ("directory", 0),
             ("file", 0),
+            ("foreign-set", 0),
             ("getter", 0),
             ("gstring", 0),
             ("list-method", 0),
@@ -2425,10 +2478,13 @@ mkdir -p "$out" && echo '{"path":":"}' > "$out/root.json"
             ("other-tree", 0),
             ("path", 0),
             ("project-dir", 0),
+            ("root-set", 0),
             ("src-dir", 0),
             ("string", 0),
             ("task-class-path", 0),
             ("task-filter", 1),
+            ("task-set", 0),
+            ("task-set-include", 0),
             ("tree", 1),
         ];
         assert_eq!(exported, expected.map(|(name, n)| (name.to_owned(), n)));
@@ -2467,6 +2523,59 @@ mkdir -p "$out" && echo '{"path":":"}' > "$out/root.json"
             }
             assert_eq!(strip(model), expected_model, "{field}");
         }
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// 只交给编译任务、没有加进源码集的目录（protobuf 0.8 插件）也是源码；
+    /// 只编译一部分的目录、替换源码集一部分的副本不是
+    #[test]
+    fn directories_given_only_to_the_compile_task_are_sources() {
+        let root = temp_dir("task-sources");
+        let [java, more, proto, part] = ["java", "more", "build/proto", "part"].map(|name| {
+            let dir = root.join(name);
+            std::fs::create_dir_all(&dir).unwrap();
+            dir
+        });
+        let task_roots = |src_dirs: &[&PathBuf], compiled: &[(&PathBuf, usize)]| {
+            let compiled = compiled.iter();
+            let compiled =
+                compiled.map(|(dir, idx)| serde_json::json!({"path": dir, "filters": [0, idx]}));
+            let model = serde_json::json!([
+                {"name": "app", "dir": root, "buildDir": root.join("build"), "sourceSets": [
+                    {"name": "main", "srcDirs": src_dirs, "compiledDirs": compiled.collect::<Vec<_>>(),
+                     "filters": [{"includes": ["**/*.java"], "excludes": []},
+                                 {"includes": ["**/*.java", "**/*.kt"], "excludes": []},
+                                 {"includes": [], "excludes": ["demo/Version.java"]},
+                                 {"includes": ["demo/**"], "excludes": []}]}]}
+            ]);
+            let import = convert(serde_json::from_value(model).unwrap());
+            assert_eq!(import.modules[0].source_roots.len(), src_dirs.len());
+            let roots = import.task_roots.into_iter();
+            roots
+                .map(|(module, root)| (module.0, root.path, root.kind))
+                .collect::<Vec<_>>()
+        };
+        let missing = root.join("missing");
+        let main = (0, more.clone(), SourceRootKind::Main);
+        let generated = (0, proto.clone(), SourceRootKind::Generated);
+        assert_eq!(
+            task_roots(
+                &[&java],
+                &[
+                    (&java, 0),
+                    (&proto, 1),
+                    (&more, 0),
+                    (&part, 2),
+                    (&missing, 0)
+                ]
+            ),
+            [generated, main]
+        );
+        assert_eq!(task_roots(&[&java], &[(&java, 0), (&part, 3)]), []);
+        // 源码集的目录有一个没编译，或者只编译了一部分
+        assert_eq!(task_roots(&[&java], &[(&proto, 0)]), []);
+        assert_eq!(task_roots(&[&java, &more], &[(&java, 0), (&proto, 0)]), []);
+        assert_eq!(task_roots(&[&java], &[(&java, 2), (&proto, 0)]), []);
         std::fs::remove_dir_all(&root).unwrap();
     }
 
@@ -2921,6 +3030,54 @@ fi
             import.modules[0].dependencies,
             vec![dep(DependencyTarget::Module(ModuleId(1)), Scope::Compile)]
         );
+    }
+
+    #[test]
+    fn last_module_owns_a_shared_build_directory() {
+        let json = r#"[
+            {"name":"first","dir":"/w/first","buildDir":"/w/out","sourceSets":[]},
+            {"name":"last","dir":"/w/last","buildDir":"/w/out","sourceSets":[]},
+            {"name":"app","dir":"/w/app","buildDir":"/w/app/build","sourceSets":[
+                {"name":"main","classpath":["/w/out/libs/x.jar"]}]}
+        ]"#;
+        let import = convert(serde_json::from_str(json).unwrap());
+        let target = DependencyTarget::Module(ModuleId(1));
+        let scope = Scope::Compile;
+        assert_eq!(
+            import.modules[2].dependencies,
+            [Dependency { target, scope }]
+        );
+    }
+
+    /// A directory on the class path counts even when it is named like a jar, unless a module compiles into it.
+    #[test]
+    fn class_directories_leave_out_jars_and_outputs_of_every_module() {
+        let dir = temp_dir("class-directories");
+        let jar = touch_jar(&dir, "lib/a.jar");
+        let classes = dir.join("lib/classes.jar");
+        std::fs::create_dir_all(&classes).unwrap();
+        let output = dir.join("out/classes");
+        let module = |name: &str, output_dirs: &[&Path]| {
+            serde_json::json!({"name": name, "dir": dir.join(name), "buildDir": dir.join(name).join("build"),
+                "sourceSets": [{"name": "main", "classpath": [jar, classes, output],
+                                "outputDirs": output_dirs}]})
+        };
+        let model =
+            serde_json::json!([module("a", &[]), module("b", &[]), module("c", &[&output])]);
+        let import = convert(serde_json::from_value(model).unwrap());
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(import.libraries.len(), 1);
+        let library = Dependency {
+            target: DependencyTarget::Library(LibraryId(0)),
+            scope: Scope::Compile,
+        };
+        for module in &import.modules {
+            assert_eq!(module.dependencies, [library]);
+            assert_eq!(
+                module.compilations[0].class_dirs,
+                std::slice::from_ref(&classes)
+            );
+        }
     }
 
     fn temp_dir(name: &str) -> PathBuf {

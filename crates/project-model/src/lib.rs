@@ -156,6 +156,8 @@ pub struct LoadedProject {
     unresolved: Vec<UnresolvedDep>,
     /// 导入器报告的模块坐标（Gradle 的 `group` 和 `name`）；Maven 模块的坐标合并时从 pom 读
     coordinates: Vec<(base_db::ModuleId, String, String)>,
+    /// 见 [`gradle::GradleImport::task_roots`]，合并时用掉
+    task_roots: Vec<(base_db::ModuleId, SourceRoot)>,
     /// Maven 模块的目录 → 版本
     versions: FxHashMap<PathBuf, String>,
     /// 没有显式配置 JDK 时工程要求的 JDK 版本（见 [`requested_jdk_version`]）；显式配置了时为 `None`
@@ -755,6 +757,7 @@ fn load_root(
     let pom = root.join("pom.xml");
     let mut unresolved = Vec::new();
     let mut coordinates = Vec::new();
+    let mut task_roots = Vec::new();
     let mut versions = FxHashMap::default();
     let mut toolchain_jdk = None;
     let mut maven_notes = maven::MavenNotes::default();
@@ -798,6 +801,7 @@ fn load_root(
                 messages.extend(import.messages);
                 unresolved = import.unresolved;
                 coordinates = import.coordinates;
+                task_roots = import.task_roots;
                 let graph = ProjectGraph {
                     modules: import.modules,
                     libraries: import.libraries,
@@ -846,6 +850,7 @@ fn load_root(
         build_files,
         unresolved,
         coordinates,
+        task_roots,
         versions,
         requested_jdk,
         platforms: PlatformPlan::default(),
@@ -1575,6 +1580,7 @@ fn load_and_merge(
             build_files: Vec::new(),
             unresolved: Vec::new(),
             coordinates: Vec::new(),
+            task_roots: Vec::new(),
             versions: FxHashMap::default(),
             requested_jdk: None,
             platforms: PlatformPlan::default(),
@@ -1618,11 +1624,28 @@ fn load_and_merge(
                 merged.coordinates.push((module, group, artifact));
             }
         }
+        for (module, root) in project.task_roots {
+            if let Some(module) = renumber(module, &merged.graph) {
+                merged.task_roots.push((module, root));
+            }
+        }
         merged.messages.extend(project.messages);
         merged.maven_notes.merge(project.maven_notes);
         merged.versions.extend(project.versions);
         merged.build_files.extend(project.build_files);
         merged.requested_jdk = merged.requested_jdk.max(project.requested_jdk);
+    }
+    let task_roots = std::mem::take(&mut merged.task_roots);
+    if !task_roots.is_empty() {
+        // 已有的源码根加载的目录不换模块，经链接到达的也一样
+        let loaded = vfs::source_dirs(&merged.graph.all_source_roots());
+        for (module, root) in task_roots {
+            if vfs::source_dirs(std::slice::from_ref(&root.path)).is_disjoint(&loaded) {
+                merged.graph.modules[module.0 as usize]
+                    .source_roots
+                    .push(root);
+            }
+        }
     }
     merged.build_files.sort();
     merged.build_files.dedup();
@@ -1732,14 +1755,32 @@ fn merge_graph(
 /// 有多个平台时每个平台都按 `graph.libraries` 的顺序放库槽：这个平台的根导入的、模块用到的库是
 /// 真的容器（几个平台共用一个容器对象），其余的是空的占位；哪里都用不到的库放在平台 0。
 pub fn build_class_paths(graph: &ProjectGraph, plan: &PlatformPlan) -> ClassPaths {
+    rebuild_class_paths(None, graph, plan)
+}
+
+/// [`build_class_paths`], or `previous` when it has the same containers and none of their files changed.
+pub fn rebuild_class_paths(
+    previous: Option<&ClassPaths>,
+    graph: &ProjectGraph,
+    plan: &PlatformPlan,
+) -> ClassPaths {
+    let (containers, same_file) = platform_containers(graph, plan);
+    let jdk = graph.jdk.as_ref();
+    if let Some(previous) = previous {
+        if previous.is_built_from(&containers, jdk, plan, &same_file) {
+            return previous.clone();
+        }
+    }
+    let class_paths = containers.into_iter().map(ClassPath::build).collect();
+    ClassPaths::new(class_paths, jdk, plan.clone(), same_file)
+}
+
+type Containers = Vec<Arc<dyn ClassContainer>>;
+
+/// The containers of each platform, and the `same_file` of [`ClassPaths::new`].
+fn platform_containers(graph: &ProjectGraph, plan: &PlatformPlan) -> (Vec<Containers>, Vec<u32>) {
     if plan.jdks.is_empty() {
-        let class_path = build_class_path(graph);
-        return ClassPaths::new(
-            vec![class_path],
-            graph.jdk.as_ref(),
-            plan.clone(),
-            Vec::new(),
-        );
+        return (vec![class_path_containers(graph)], Vec::new());
     }
     let platforms = plan.jdks.len() + 1;
     let mut used = vec![vec![false; platforms]; graph.libraries.len()];
@@ -1783,7 +1824,7 @@ pub fn build_class_paths(graph: &ProjectGraph, plan: &PlatformPlan) -> ClassPath
     let libraries: Vec<Arc<dyn ClassContainer>> =
         graph.libraries.iter().map(library_container).collect();
     let unused: Arc<dyn ClassContainer> = Arc::new(UnusedLibrary);
-    let class_paths = std::iter::once(graph.jdk.as_ref())
+    let platforms = std::iter::once(graph.jdk.as_ref())
         .chain(plan.jdks.iter().map(Some))
         .enumerate()
         .map(|(platform, jdk)| {
@@ -1804,10 +1845,10 @@ pub fn build_class_paths(graph: &ProjectGraph, plan: &PlatformPlan) -> ClassPath
             if let Some(jdk) = jdk {
                 containers.extend(jdk_containers(jdk, plan.api_releases[platform]));
             }
-            ClassPath::build(containers)
+            containers
         })
         .collect();
-    ClassPaths::new(class_paths, graph.jdk.as_ref(), plan.clone(), same_file)
+    (platforms, same_file)
 }
 
 /// 一个平台用不到的库占的槽：没有类，也没有路径。
@@ -1839,6 +1880,10 @@ fn library_container(lib: &LibraryData) -> Arc<dyn ClassContainer> {
 
 /// 为工程图建立二进制类路径索引：依赖库在前，JDK 在后。
 pub fn build_class_path(graph: &ProjectGraph) -> ClassPath {
+    ClassPath::build(class_path_containers(graph))
+}
+
+fn class_path_containers(graph: &ProjectGraph) -> Containers {
     let mut containers: Vec<Arc<dyn ClassContainer>> =
         graph.libraries.iter().map(library_container).collect();
     let libraries: FxHashSet<&Path> = graph
@@ -1852,7 +1897,7 @@ pub fn build_class_path(graph: &ProjectGraph) -> ClassPath {
     if let Some(jdk) = &graph.jdk {
         containers.extend(jdk_containers(jdk, graph.api_release()));
     }
-    ClassPath::build(containers)
+    containers
 }
 
 /// The [`ModuleData::repackaged_jars`] that hold a class no module compiles, with only those classes.
@@ -1931,36 +1976,39 @@ fn file_classes(dir: &Path) -> Vec<String> {
 mod tests {
     use super::*;
 
+    /// A class file without members.
+    fn class_bytes(name: &str) -> Vec<u8> {
+        let mut bytes = vec![0xCA, 0xFE, 0xBA, 0xBE, 0, 0, 0, 52, 0, 5];
+        for (index, name) in [(1, name), (3, "java/lang/Object")] {
+            bytes.push(1);
+            bytes.extend((name.len() as u16).to_be_bytes());
+            bytes.extend(name.as_bytes());
+            bytes.extend([7, 0, index]);
+        }
+        // public, this_class, super_class, and no members
+        bytes.extend([0, 1, 0, 2, 0, 4, 0, 0, 0, 0, 0, 0, 0, 0]);
+        bytes
+    }
+
+    fn write_jar(path: PathBuf, classes: &[&str]) -> PathBuf {
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let mut jar = zip::ZipWriter::new(std::fs::File::create(&path).unwrap());
+        for class in classes {
+            let options = zip::write::SimpleFileOptions::default();
+            jar.start_file(format!("{class}.class"), options).unwrap();
+            std::io::Write::write_all(&mut jar, &class_bytes(class)).unwrap();
+        }
+        jar.finish().unwrap();
+        path
+    }
+
     /// Repackaged jars follow the libraries with only the classes that no module compiles, on the platforms
     /// of the modules that list them, and never twice when a library is the same jar.
     #[test]
     fn repackaged_jars_follow_the_libraries_with_the_classes_no_module_compiles() {
         let dir = std::env::temp_dir().join(format!("ja-repackaged-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
-        let class_bytes = |name: &str| {
-            let mut bytes = vec![0xCA, 0xFE, 0xBA, 0xBE, 0, 0, 0, 52, 0, 5];
-            for (index, name) in [(1, name), (3, "java/lang/Object")] {
-                bytes.push(1);
-                bytes.extend((name.len() as u16).to_be_bytes());
-                bytes.extend(name.as_bytes());
-                bytes.extend([7, 0, index]);
-            }
-            // public, this_class, super_class, and no members
-            bytes.extend([0, 1, 0, 2, 0, 4, 0, 0, 0, 0, 0, 0, 0, 0]);
-            bytes
-        };
-        let jar = |name: &str, classes: &[&str]| {
-            let path = dir.join(name);
-            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-            let mut jar = zip::ZipWriter::new(std::fs::File::create(&path).unwrap());
-            for class in classes {
-                let options = zip::write::SimpleFileOptions::default();
-                jar.start_file(format!("{class}.class"), options).unwrap();
-                std::io::Write::write_all(&mut jar, &class_bytes(class)).unwrap();
-            }
-            jar.finish().unwrap();
-            path
-        };
+        let jar = |name: &str, classes: &[&str]| write_jar(dir.join(name), classes);
         for file in ["src/own/Source.java", "out/own/Compiled.class"] {
             std::fs::create_dir_all(dir.join(file).parent().unwrap()).unwrap();
             std::fs::write(dir.join(file), "").unwrap();
@@ -2033,7 +2081,15 @@ mod tests {
             api_releases: vec![None, None],
             libraries: Vec::new(),
         };
+        build_class_paths(&graph, &plan);
         let class_paths = build_class_paths(&graph, &plan);
+        // The same archives, but the module now compiles one more of the classes itself
+        let kept = |rebuilt: ClassPaths| Arc::ptr_eq(class_paths.view(1), rebuilt.view(1));
+        assert!(kept(rebuild_class_paths(Some(&class_paths), &graph, &plan)));
+        std::fs::write(dir.join("src/own/Other.java"), "").unwrap();
+        let rebuilt = rebuild_class_paths(Some(&class_paths), &graph, &plan);
+        assert_eq!(rebuilt.view(1).containers_of("own/Other").count(), 0);
+        assert!(!kept(rebuilt));
         let _ = std::fs::remove_dir_all(&dir);
         assert_eq!(class_paths.view(0).container_index(&mixed), None);
         assert!(class_paths.view(1).container_index(&mixed).is_some());
@@ -2052,6 +2108,105 @@ mod tests {
             runtime_class_path(&graph, base_db::ModuleId(1), false).entries,
             runtime_class_path(&without, base_db::ModuleId(1), false).entries
         );
+    }
+
+    /// Class paths are kept exactly when building them again gives the same files, and what is built instead
+    /// has the new classes.
+    #[test]
+    fn class_paths_are_rebuilt_when_a_container_changes() {
+        let dir = std::env::temp_dir().join(format!("ja-rebuild-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let jar = |name: &str, classes: &[&str]| write_jar(dir.join(name), classes);
+        let library = |jar: &Path| LibraryData {
+            name: String::new(),
+            jar: jar.to_owned(),
+            sources: None,
+        };
+        let jdk = |name: &str| JdkInfo {
+            home: dir.join(name),
+            version: 17,
+            java_version: "17".to_owned(),
+            src_zip: None,
+        };
+        let a = jar("a.jar", &["p/A"]);
+        let b = jar("b.jar", &["p/B"]);
+        let classes = dir.join("classes");
+        std::fs::create_dir_all(&classes).unwrap();
+        let one = ProjectGraph {
+            libraries: vec![library(&a)],
+            ..ProjectGraph::default()
+        };
+        let two = ProjectGraph {
+            libraries: vec![library(&a), library(&b)],
+            ..ProjectGraph::default()
+        };
+        let swapped = ProjectGraph {
+            libraries: vec![library(&b), library(&a)],
+            ..ProjectGraph::default()
+        };
+        let with_dir = ProjectGraph {
+            libraries: vec![library(&a), library(&classes)],
+            ..ProjectGraph::default()
+        };
+        let with_jdk = ProjectGraph {
+            jdk: Some(jdk("jdk-a")),
+            ..two.clone()
+        };
+        let plain = PlatformPlan::default();
+        let platforms = |name: &str| PlatformPlan {
+            jdks: vec![jdk(name)],
+            api_releases: vec![None, None],
+            libraries: vec![(b.clone(), 1)],
+            ..PlatformPlan::default()
+        };
+        let (x, y) = (platforms("jdk-x"), platforms("jdk-y"));
+        let cases = [
+            (&one, &plain),
+            (&two, &plain),
+            (&swapped, &plain),
+            (&with_dir, &plain),
+            (&with_jdk, &plain),
+            (&two, &x),
+            (&two, &y),
+        ];
+        // The second build reads the index cache that the first one wrote, see `ClassPath::same_files`
+        let build = |(graph, plan)| {
+            build_class_paths(graph, plan);
+            build_class_paths(graph, plan)
+        };
+        let kept = |previous: &ClassPaths, rebuilt: &ClassPaths| {
+            (0..previous.platform_count().min(rebuilt.platform_count()) as u32)
+                .all(|p| Arc::ptr_eq(previous.view(p), rebuilt.view(p)))
+        };
+        let check = |previous: &ClassPaths, (graph, plan)| {
+            let rebuilt = rebuild_class_paths(Some(previous), graph, plan);
+            let built = build_class_paths(graph, plan);
+            assert_eq!(kept(previous, &rebuilt), previous.same_files(&built));
+            assert_eq!(rebuilt.platform_count(), built.platform_count());
+            for platform in 0..built.platform_count() as u32 {
+                let (rebuilt, built) = (rebuilt.view(platform), built.view(platform));
+                assert_eq!(rebuilt.summaries(), built.summaries());
+            }
+            kept(previous, &rebuilt)
+        };
+        for (i, from) in cases.into_iter().enumerate() {
+            let previous = build(from);
+            for (j, to) in cases.into_iter().enumerate() {
+                // A directory of classes never counts as unchanged
+                assert_eq!(check(&previous, to), i == j && i != 3, "{i} -> {j}");
+            }
+        }
+
+        // The build tool writes another jar to the same path, or removes it
+        for (graph, plan) in [(&two, &plain), (&two, &x)] {
+            jar("b.jar", &["p/B"]);
+            let previous = build((graph, plan));
+            jar("b.jar", &["p/C", "p/D"]);
+            assert!(!check(&previous, (graph, plan)));
+            std::fs::remove_file(&b).unwrap();
+            assert!(!check(&previous, (graph, plan)));
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// 一组里的几个根导入同一个模块时，合并只留第一份：能用的 JDK API 仍按组里最高的 `--release`，
@@ -3676,6 +3831,85 @@ mod tests {
         assert_eq!(loaded.kind, ProjectKind::Maven);
         assert_eq!(module_deps(&loaded.graph, "app"), ["lib"]);
         assert!(module_deps(&loaded.graph, "lib").is_empty());
+    }
+
+    /// 只有编译任务知道的目录，已有的源码根（也包括另一个工程的）加载了就不换模块，经链接到达的也一样
+    #[cfg(unix)]
+    #[test]
+    fn directories_only_a_gradle_task_compiles_keep_their_owner() {
+        use std::os::unix::fs::symlink;
+
+        let dir = std::env::temp_dir().join(format!("ja-gradle-task-roots-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        for path in [
+            "a/src",
+            "a/gen/pkg",
+            "a/outer",
+            "b/src/pkg",
+            "shared/pkg",
+            "linked",
+        ] {
+            std::fs::create_dir_all(dir.join(path)).unwrap();
+        }
+        let dir = dir.canonicalize().unwrap();
+        for name in ["a", "b"] {
+            std::fs::write(dir.join(name).join("settings.gradle"), "").unwrap();
+        }
+        // 目录自己是链接，目录里有链接，已有的源码根里有链接
+        symlink(dir.join("b/src"), dir.join("a/alias")).unwrap();
+        symlink(dir.join("b"), dir.join("a/outer/b")).unwrap();
+        symlink(dir.join("linked"), dir.join("b/src/linked")).unwrap();
+        let mut caches = Vec::new();
+        for (name, src_dirs, task_dirs) in [
+            (
+                "a",
+                vec!["a/src"],
+                vec![
+                    "a/src",
+                    "a/gen",
+                    "shared",
+                    "shared/pkg",
+                    "a/alias",
+                    "a/outer",
+                    "linked",
+                ],
+            ),
+            ("b", vec!["b/src", "shared"], vec![]),
+        ] {
+            let task_dirs = task_dirs.iter();
+            let task_dirs =
+                task_dirs.map(|path| serde_json::json!({"path": dir.join(path), "filters": []}));
+            let src_dirs: Vec<_> = src_dirs.iter().map(|path| dir.join(path)).collect();
+            let model = serde_json::json!([
+                {"name": name, "dir": dir.join(name), "buildDir": dir.join(name).join("build"),
+                 "sourceSets": [{"name": "main", "srcDirs": src_dirs,
+                                 "compiledDirs": task_dirs.collect::<Vec<_>>()}]}
+            ]);
+            let cache = gradle::cache_file(&dir.join(name)).expect("没有可用的缓存目录");
+            std::fs::create_dir_all(cache.parent().unwrap()).unwrap();
+            std::fs::write(&cache, model.to_string()).unwrap();
+            caches.push(cache);
+        }
+        let options = LoadOptions {
+            jdk_home: None,
+            maven_use_cli: false,
+            gradle_allow_run: false,
+            ..LoadOptions::default()
+        };
+        // 编译任务的工程先导入、后导入都一样
+        let roots = |order: [&str; 2]| {
+            let graph = load_projects(&order.map(|name| dir.join(name)), &options).graph;
+            let module = graph.modules.into_iter().find(|module| module.name == "a");
+            let roots = module.unwrap().source_roots.into_iter();
+            roots.map(|root| root.path).collect::<Vec<_>>()
+        };
+        let expected = ["a/src", "a/gen"].map(|path| dir.join(path));
+        assert_eq!(roots(["a", "b"]), expected);
+        assert_eq!(roots(["b", "a"]), expected);
+        for cache in caches {
+            let _ = std::fs::remove_file(cache);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

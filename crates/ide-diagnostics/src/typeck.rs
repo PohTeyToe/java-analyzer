@@ -283,35 +283,17 @@ fn final_assignments(
                 )
             }
         };
-        if !is_final {
-            continue;
-        }
         // 已经有初值（或进入体时已经赋值）的 final：任何赋值都非法
-        if initial {
-            for &range in targets {
-                out.push(error(
-                    range,
-                    DiagnosticCode::AssignToFinal,
-                    base_db::tr!(
-                        "不能给 final 变量 `{}` 赋值",
-                        "Cannot assign a value to final variable `{}`",
-                        local.name
-                    ),
-                ));
-            }
+        if !is_final || !initial {
             continue;
         }
-        // 没有初值的 final：只有可能重复赋值时才报
-        let mut analysis = MaybeAssigned::new(targets);
-        analysis.reset_at(local.decl_range, initial);
-        analysis.run(body, initial);
-        for &range in analysis.reports() {
+        for &range in targets {
             out.push(error(
                 range,
                 DiagnosticCode::AssignToFinal,
                 base_db::tr!(
-                    "变量 `{}` 可能已经被赋值",
-                    "Variable `{}` might already have been assigned",
+                    "不能给 final 变量 `{}` 赋值",
+                    "Cannot assign a value to final variable `{}`",
                     local.name
                 ),
             ));
@@ -1312,6 +1294,39 @@ fn class_at(sema: &Semantics<'_>, file: SourceFile, node: &SyntaxNode) -> Option
         .or_else(|| sema.enclosing_class(file, node))
 }
 
+/// Whether the node sits inside the body of an anonymous class the lowering did not
+/// register: a creation written with a diamond or through a qualifier. Such a class has
+/// no superclass in the model (the diamond's arguments need inference), so a `protected`
+/// decision that hinges on the anonymous class being a subclass cannot be concluded.
+fn inside_unregistered_anonymous_body(node: &SyntaxNode) -> bool {
+    let mut current = node.clone();
+    loop {
+        let Some(parent) = current.parent() else {
+            return false;
+        };
+        let is_class_body = current.kind() == SyntaxKind::CLASS_BODY;
+        current = parent;
+        if !is_class_body {
+            continue;
+        }
+        let Some(new) = ast::NewExpr::cast(current.clone()) else {
+            continue;
+        };
+        let unregistered = new.qualifier().is_some()
+            || new.ty().is_some_and(|ty| match ty {
+                ast::Type::ClassType(class) => class
+                    .syntax()
+                    .descendants()
+                    .filter_map(ast::TypeArgList::cast)
+                    .any(|list| list.args().next().is_none()),
+                _ => false,
+            });
+        if unregistered {
+            return true;
+        }
+    }
+}
+
 /// 访问处由内到外的各层类：`from`（最内层），局部类和匿名类，具名类及其外层类。
 fn enclosing_classes(
     db: &dyn Db,
@@ -1512,6 +1527,19 @@ fn member_access(
                         .and_then(|receiver| receiver.as_class()),
                 )
                 .any(|class| !hierarchy_is_resolved(db, class))
+        {
+            continue;
+        }
+        // 菱形或带限定符的匿名类没有登记成类，它的父类未知：匿名类是不是声明类的子类决定
+        // 隐式 this / super 对 protected 成员的访问，javac 恰好在是子类时接受 —— 得不出结论
+        // 就不报。写出了接收者的访问由 JLS 6.6.2.1 的接收者规则决定，维持原判。
+        let implicit_this_or_super = receiver
+            .as_ref()
+            .map(|expr| expr.syntax().kind() == SyntaxKind::SUPER_EXPR)
+            .unwrap_or(true);
+        if flags.visibility() == Visibility::Protected
+            && implicit_this_or_super
+            && inside_unregistered_anonymous_body(&access)
         {
             continue;
         }
@@ -6939,6 +6967,13 @@ fn type_access(
     {
         return;
     }
+    // 和成员访问一样：菱形或带限定符的匿名类没有登记成类，父类未知，它是不是声明类的
+    // 子类得不出结论，javac 恰好在是子类时接受这类引用 —— 不报。类型名不受接收者规则
+    // 约束，这里没有写不写出接收者之分。
+    if visibility == Visibility::Protected && inside_unregistered_anonymous_body(class_ty.syntax())
+    {
+        return;
+    }
     // 类型名不像实例成员那样受接收者规则约束：JLS 6.6.2.1 的接收者规则只针对实例字段 /
     // 方法，子类里 `P.I` 形式的成员类型引用 javac 也接受。访问处的各层外层类都算。
     let accessible = enclosing_classes(db, sema, file, class_ty.syntax(), from)
@@ -7644,7 +7679,8 @@ fn type_arg_shape(db: &dyn Db, ty: &Ty, class_ty: &ast::ClassType, out: &mut Vec
     }
 }
 
-/// 在静态上下文里用到了外层类的类型参数（`static T value;`、`static List<T> of()`）。
+/// 在静态上下文里用到了外层类的类型参数（`static T value;`、`static List<T> of()`），或者泛型外层类的
+/// 内部类：`Inner` 是 `Outer<T>.Inner` 的简写，同样带着 `T`。
 fn static_type_param(
     sema: &Semantics<'_>,
     file: SourceFile,
@@ -7655,11 +7691,40 @@ fn static_type_param(
     if class_ty.qualifier().is_some() || class_ty.type_arg_list().is_some() {
         return;
     }
-    let Ty::TypeParam(param) = ty else {
-        return;
-    };
-    let hir::GenericOwner::Class(owner) = param.owner else {
-        return;
+    let db = sema.db;
+    let (owner, inner) = match ty {
+        Ty::TypeParam(param) => match param.owner {
+            hir::GenericOwner::Class(owner) => (owner, None),
+            _ => return,
+        },
+        Ty::Class(class, _) => {
+            // `outer.new Inner()` 的外层实例是 `outer`
+            let has_outer = class_ty.syntax().parent().is_some_and(|parent| {
+                parent.kind() == SyntaxKind::NEW_EXPR
+                    && class_ty
+                        .syntax()
+                        .siblings(syntax::Direction::Prev)
+                        .any(|node| ast::Expr::can_cast(node.kind()))
+            });
+            if has_outer {
+                return;
+            }
+            let Some(owner) = hir::outer_class(db, *class) else {
+                return;
+            };
+            let is_generic =
+                hir::class_header(db, owner).is_some_and(|data| !data.type_params.is_empty());
+            let is_inner = hir::class_header(db, *class).is_some_and(|data| {
+                !data.flags.is_static()
+                    && !data.flags.contains(hir::Modifiers::SYNTHETIC)
+                    && !data.flags.contains(hir::Modifiers::LOCAL_CLASS)
+            });
+            if !is_generic || !is_inner {
+                return;
+            }
+            (owner, Some(*class))
+        }
+        _ => return,
     };
     let has_static = |node: &SyntaxNode| {
         node.children()
@@ -7677,7 +7742,9 @@ fn static_type_param(
             })
     };
     let mut static_seen = false;
+    let mut child = class_ty.syntax().clone();
     for ancestor in class_ty.syntax().ancestors().skip(1) {
+        let from = std::mem::replace(&mut child, ancestor.clone());
         if matches!(
             ancestor.kind(),
             SyntaxKind::METHOD_DECL | SyntaxKind::CONSTRUCTOR_DECL
@@ -7708,23 +7775,41 @@ fn static_type_param(
                 if class != owner && declares_same(&ancestor) {
                     return;
                 }
+                // 中间的类也继承了这个内部类时，名字是从它那里找到的
+                if class != owner
+                    && inner.is_some_and(|inner| hir::member_type(db, class, &name) == Some(inner))
+                {
+                    return;
+                }
                 if class == owner {
                     if static_seen {
                         out.push(error(
                             class_ty.syntax().text_range(),
                             DiagnosticCode::StaticContext,
-                            base_db::tr!(
-                                "不能在静态上下文里引用类型参数 `{}`",
-                                "Non-static type variable `{}` cannot be referenced from a static context",
-                                class_ty.syntax().text()
-                            ),
+                            if inner.is_some() {
+                                base_db::tr!(
+                                    "不能在静态上下文里引用泛型类的内部类 `{}`",
+                                    "Non-static class `{}` of a generic class cannot be referenced from a static context",
+                                    class_ty.syntax().text()
+                                )
+                            } else {
+                                base_db::tr!(
+                                    "不能在静态上下文里引用类型参数 `{}`",
+                                    "Non-static type variable `{}` cannot be referenced from a static context",
+                                    class_ty.syntax().text()
+                                )
+                            },
                         ));
                     }
                     return;
                 }
                 // 静态成员类，以及隐含静态的成员接口 / 枚举 / 记录
-                static_seen |=
-                    has_static(&ancestor) || !matches!(ancestor.kind(), SyntaxKind::CLASS_DECL);
+                // 类头里的名字不在它的静态上下文里（记录的组件在）；类型参数照旧
+                let in_header = inner.is_some()
+                    && !matches!(from.kind(), SyntaxKind::CLASS_BODY | SyntaxKind::PARAM_LIST);
+                static_seen |= !in_header
+                    && (has_static(&ancestor)
+                        || !matches!(ancestor.kind(), SyntaxKind::CLASS_DECL));
             }
         }
     }
@@ -8656,6 +8741,10 @@ fn declaration_checks(view: &View<'_>, out: &mut Vec<Diagnostic>) {
     let escaped = crate::view::has_unusual_escape(db, file);
     let lombok = view.file_contains("lombok");
     for node in view.nodes() {
+        if node.kind() == SyntaxKind::ANNOTATION {
+            repeated_type_annotation_checks(db, sema, file, &node, out);
+            continue;
+        }
         if node.kind() == SyntaxKind::COMPILATION_UNIT {
             compact_source_member_checks(db, sema, file, &node, out);
             continue;
@@ -8820,6 +8909,7 @@ fn declaration_checks(view: &View<'_>, out: &mut Vec<Diagnostic>) {
                     let range = name.syntax().text_range();
                     functional_interface_annotation(db, sema, file, &decl, class, out);
                     cyclic_inheritance(db, sema, file, &decl, class, out);
+                    crate::generic_superinterfaces::diagnose(db, view.platform, class, range, out);
                     // 有常量带类体的枚举：抽象方法可以由常量的类体实现，在常量上检查
                     if enum_has_constant_bodies(&node) {
                         inherited_method_checks(db, view.platform, class, range, out);
@@ -8856,6 +8946,15 @@ fn declaration_checks(view: &View<'_>, out: &mut Vec<Diagnostic>) {
                 }
             }
             cyclic_inheritance(db, sema, file, &decl, class, out);
+            if let Some(name) = decl.name() {
+                crate::generic_superinterfaces::diagnose(
+                    db,
+                    view.platform,
+                    class,
+                    name.syntax().text_range(),
+                    out,
+                );
+            }
             implicit_super_calls(db, class, &decl, out);
             // 有常量带类体的枚举：抽象方法可以由常量的类体实现，在常量上检查
             if let Some(name) = node.children().find_map(ast::Name::cast) {
@@ -10722,7 +10821,7 @@ fn inapplicable_container(
     db: &dyn Db,
     sema: &Semantics<'_>,
     use_file: SourceFile,
-    class: ClassId,
+    container: ClassId,
     annotation: &ast::Annotation,
 ) -> Option<String> {
     let scope = sema.type_scope(use_file, annotation.syntax());
@@ -10731,12 +10830,96 @@ fn inapplicable_container(
     if site.accepts & AnnotationTargets::RECORD_COMPONENT != 0 {
         return None;
     }
-    let (file, repeatable) = repeatable_annotation_of(db, sema, class)?;
-    let container = repeatable_container(db, sema, file, &repeatable)?;
     let data = class_header(db, container)?;
     let targets = known_targets(db, sema, container, &data, AnnotationTargets::DEFAULT.0)?;
     // 类型注解能不能写在这里，`annotation_site` 判断得不完整，不据此报错
     (targets & (site.accepts | AnnotationTargets::TYPE_USE) == 0).then(|| data.name.to_string())
+}
+
+/// Type annotations on one segment/dimension form a separate annotation group
+/// (JLS 9.7.5). A different array dimension or type argument is independent.
+fn repeated_type_annotation_checks(
+    db: &dyn Db,
+    sema: &Semantics<'_>,
+    file: SourceFile,
+    first: &SyntaxNode,
+    out: &mut Vec<Diagnostic>,
+) {
+    let Some(parent) = first.parent() else {
+        return;
+    };
+    let dimension_owner = matches!(
+        parent.kind(),
+        SyntaxKind::VARIABLE_DECLARATOR
+            | SyntaxKind::PARAM
+            | SyntaxKind::METHOD_DECL
+            | SyntaxKind::ARRAY_CREATION_EXPR
+    );
+    if !dimension_owner
+        && !matches!(
+            parent.kind(),
+            SyntaxKind::CLASS_TYPE
+                | SyntaxKind::PRIMITIVE_TYPE
+                | SyntaxKind::ARRAY_TYPE
+                | SyntaxKind::WILDCARD_TYPE
+        )
+    {
+        return;
+    }
+    // The declaration checker already handles annotations on void.
+    if parent.kind() == SyntaxKind::PRIMITIVE_TYPE
+        && parent
+            .children_with_tokens()
+            .any(|e| e.kind() == SyntaxKind::VOID_KW)
+    {
+        return;
+    }
+    let previous =
+        std::iter::successors(first.prev_sibling_or_token(), |e| e.prev_sibling_or_token())
+            .find(|e| !e.kind().is_trivia());
+    if previous.is_some_and(|e| e.kind() == SyntaxKind::ANNOTATION) {
+        return;
+    }
+    let mut following =
+        std::iter::successors(first.next_sibling_or_token(), |e| e.next_sibling_or_token())
+            .filter(|e| !e.kind().is_trivia())
+            .peekable();
+    if following
+        .peek()
+        .is_none_or(|e| e.kind() != SyntaxKind::ANNOTATION)
+    {
+        return;
+    }
+    let Some(first) = ast::Annotation::cast(first.clone()) else {
+        return;
+    };
+    let mut annotations = vec![first];
+    while following
+        .peek()
+        .is_some_and(|e| e.kind() == SyntaxKind::ANNOTATION)
+    {
+        if let Some(annotation) = following
+            .next()
+            .and_then(|e| e.into_node())
+            .and_then(ast::Annotation::cast)
+        {
+            annotations.push(annotation);
+        }
+    }
+    // Trailing dimensions and ellipses live directly on their declaration or
+    // array creation. A bracket, dimension node, or ellipsis must follow the
+    // run, so incomplete declarations and separate dimensions do not mix.
+    if dimension_owner
+        && following.peek().is_none_or(|e| {
+            !matches!(
+                e.kind(),
+                SyntaxKind::L_BRACK | SyntaxKind::ELLIPSIS | SyntaxKind::DIM_EXPR
+            )
+        })
+    {
+        return;
+    }
+    repeated_annotation_group(db, sema, file, annotations, out);
 }
 
 /// 同一个声明上重复使用同一个注解（JLS 9.6.3）：不是 `@Repeatable` 的注解只能出现一次；
@@ -10748,8 +10931,17 @@ fn repeated_annotation_checks(
     owner: &SyntaxNode,
     out: &mut Vec<Diagnostic>,
 ) {
-    let annotations: Vec<ast::Annotation> =
-        owner.children().filter_map(ast::Annotation::cast).collect();
+    let annotations = owner.children().filter_map(ast::Annotation::cast).collect();
+    repeated_annotation_group(db, sema, file, annotations, out);
+}
+
+fn repeated_annotation_group(
+    db: &dyn Db,
+    sema: &Semantics<'_>,
+    file: SourceFile,
+    annotations: Vec<ast::Annotation>,
+    out: &mut Vec<Diagnostic>,
+) {
     if annotations.len() < 2 {
         return;
     }
@@ -10759,7 +10951,7 @@ fn repeated_annotation_checks(
             groups.entry(class).or_default().push(annotation);
         }
     }
-    for (class, uses) in groups {
+    for (&class, uses) in &groups {
         if uses.len() < 2 {
             continue;
         }
@@ -10791,8 +10983,27 @@ fn repeated_annotation_checks(
                     ),
                 ));
             }
-            Repeatability::Repeatable => {
-                if let Some(container) = inapplicable_container(db, sema, file, class, &uses[0]) {
+            Repeatability::Repeatable(container) => {
+                // JLS 9.7.5: the implicit container produced by two or more
+                // repeated annotations cannot coexist with an explicit container
+                // annotation at the same location. A single direct annotation
+                // alongside its explicit container is legal.
+                if let Some(explicit) = groups.get(&container).and_then(|uses| uses.first()) {
+                    if let Some(data) = class_header(db, container) {
+                        out.push(error(
+                            explicit.syntax().text_range(),
+                            DiagnosticCode::InvalidAnnotation,
+                            base_db::tr!(
+                                "显式包含注解 {} 不能与重复的注解 {} 同时使用",
+                                "Explicit container annotation {} cannot coexist with repeated annotation {}",
+                                data.name,
+                                name
+                            ),
+                        ));
+                    }
+                } else if let Some(container) =
+                    inapplicable_container(db, sema, file, container, &uses[0])
+                {
                     out.push(error(
                         uses[0].syntax().text_range(),
                         DiagnosticCode::InvalidAnnotation,
@@ -10814,7 +11025,7 @@ fn repeated_annotation_checks(
 #[derive(Debug)]
 enum Repeatability {
     NotRepeatable,
-    Repeatable,
+    Repeatable(ClassId),
     /// 写了 `@Repeatable`，但容器注解不合法
     Invalid,
     /// 容器信息看不出来（例如来自 class 文件），保守当作可重复
@@ -10825,7 +11036,28 @@ fn repeatability(db: &dyn Db, sema: &Semantics<'_>, class: ClassId) -> Repeatabi
     let Some(data) = class_header(db, class) else {
         return Repeatability::Unknown;
     };
-    if data.kind != ClassKind::Annotation || !data.has_annotation("Repeatable") {
+    if data.kind != ClassKind::Annotation {
+        return Repeatability::NotRepeatable;
+    }
+    let has_marker = data.has_annotation("Repeatable");
+    // Source annotation names can contain whitespace, comments or escapes.
+    // Do not classify a potentially genuine @Repeatable as non-repeatable
+    // based solely on the unnormalized lowering-time spelling.
+    if !has_marker
+        && (!data.is_source
+            || !data.annotations.iter().any(|a| {
+                let simple = a.rsplit(['.', '/', '$']).next().unwrap_or(a).trim();
+                simple == "Repeatable"
+                    || simple.contains('\\')
+                    || (simple.contains("Repeatable")
+                        && (simple.contains("/*") || simple.contains("//")))
+                    || (!simple.is_ascii()
+                        && simple
+                            .chars()
+                            .filter(char::is_ascii)
+                            .eq("Repeatable".chars()))
+            }))
+    {
         return Repeatability::NotRepeatable;
     }
     // class 文件里只有注解名，拿不到 @Repeatable 的实参
@@ -10833,13 +11065,25 @@ fn repeatability(db: &dyn Db, sema: &Semantics<'_>, class: ClassId) -> Repeatabi
         return Repeatability::Unknown;
     }
     let Some((file, annotation)) = repeatable_annotation_of(db, sema, class) else {
-        return Repeatability::NotRepeatable;
+        return if has_marker
+            || annotation_type_decl_of(db, class).is_some_and(|(file, decl)| {
+                ast::TypeDecl::AnnotationTypeDecl(decl)
+                    .modifier_list()
+                    .is_some_and(|list| {
+                        list.annotations()
+                            .all(|ann| resolve_annotation_class(db, sema, file, &ann).is_some())
+                    })
+            }) {
+            Repeatability::NotRepeatable
+        } else {
+            Repeatability::Unknown
+        };
     };
     let Some(container) = repeatable_container(db, sema, file, &annotation) else {
         return Repeatability::Unknown;
     };
     if repeatable_container_problems(db, class, container).is_empty() {
-        Repeatability::Repeatable
+        Repeatability::Repeatable(container)
     } else {
         Repeatability::Invalid
     }
@@ -11178,6 +11422,22 @@ fn canonical_constructor_shape(
     } else {
         CanonicalShape::Canonical
     }
+}
+
+/// 写了形参列表的规范构造器，声明也没有问题。
+pub(crate) fn is_valid_canonical_constructor(view: &View<'_>, ctor: &ast::ConstructorDecl) -> bool {
+    let Some(record) = ctor
+        .syntax()
+        .parent()
+        .and_then(|body| body.parent())
+        .and_then(ast::RecordDecl::cast)
+    else {
+        return false;
+    };
+    let (db, sema, file) = (view.db, &view.sema, view.file);
+    let components = record_components(sema, file, &record);
+    canonical_constructor_shape(db, sema, file, &components, ctor) == CanonicalShape::Canonical
+        && canonical_declaration_problem(db, sema, file, &record, &components, ctor).is_none()
 }
 
 /// 规范构造器的声明部分不合法的地方：`throws` 子句、类型参数、和组件不同的形参名、
@@ -11548,8 +11808,13 @@ fn record_declaration_checks(
 pub(crate) fn record_constructor_initialization(view: &View<'_>, out: &mut Vec<Diagnostic>) {
     let (db, sema, file) = (view.db, &view.sema, view.file);
     for record in view.root.descendants().filter_map(ast::RecordDecl::cast) {
+        // 局部记录由 [`crate::assignment`] 随所在的体一起检查
+        let decl = ast::TypeDecl::RecordDecl(record.clone());
+        if sema.class_of_decl(file, &decl).is_none() {
+            continue;
+        }
         let components = record_components(sema, file, &record);
-        let Some(body) = ast::TypeDecl::RecordDecl(record.clone()).body() else {
+        let Some(body) = decl.body() else {
             continue;
         };
         for ctor in body.members().filter_map(|member| match member {
@@ -11581,7 +11846,6 @@ pub(crate) fn record_constructor_initialization(view: &View<'_>, out: &mut Vec<D
                     view,
                     assigned: false,
                     reportable: None,
-                    check_local_captures: false,
                     bad_reads: Vec::new(),
                     returns: Vec::new(),
                     labeled_breaks: Vec::new(),
@@ -11701,6 +11965,9 @@ fn body_checks(view: &View<'_>, out: &mut Vec<Diagnostic>) {
         let body = file_body.id;
         let node = file_body.node.clone();
         let result = file_body.result(view);
+        crate::timing::timed("assignment::check_body", || {
+            crate::assignment::check_body(view, file_body, out)
+        });
         let features = BodyFeatures::of(&node);
         if features.writes {
             final_assignments(db, sema, file, &node, &result, out);

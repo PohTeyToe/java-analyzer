@@ -769,16 +769,50 @@ fn used_as_receiver(call: &ast::MethodCall) -> bool {
 /// 可以带着目标类型安全地重新推断一遍的实参：方法调用或对象创建，里面没有类体、switch 表达式
 /// 和模式。lambda 可以有（形参在新的作用域里重新声明，结果覆盖第一遍的）。
 fn is_retargetable(arg: &ast::Expr) -> bool {
-    matches!(arg, ast::Expr::MethodCall(_) | ast::Expr::NewExpr(_))
-        && !arg.syntax().descendants().any(|n| {
-            matches!(
-                n.kind(),
-                SyntaxKind::CLASS_BODY
-                    | SyntaxKind::SWITCH_EXPR
-                    | SyntaxKind::TYPE_PATTERN
-                    | SyntaxKind::RECORD_PATTERN
-            )
-        })
+    poly_adapt_operands(arg).is_some_and(|operands| {
+        !operands.is_empty()
+            && operands
+                .iter()
+                .all(|operand| matches!(operand, ast::Expr::MethodCall(_) | ast::Expr::NewExpr(_)))
+    }) && !arg.syntax().descendants().any(|n| {
+        matches!(
+            n.kind(),
+            SyntaxKind::CLASS_BODY
+                | SyntaxKind::SWITCH_EXPR
+                | SyntaxKind::TYPE_PATTERN
+                | SyntaxKind::RECORD_PATTERN
+        )
+    })
+}
+
+/// The expression without its parentheses: parens do not change poly-ness, `(e)` is a poly
+/// expression exactly when `e` is.
+fn paren_transparent(expr: &ast::Expr) -> Option<ast::Expr> {
+    let mut current = expr.clone();
+    while let ast::Expr::ParenExpr(paren) = &current {
+        current = paren.expr()?;
+    }
+    Some(current)
+}
+
+/// The generic invocation operands an argument adapts through: the argument itself with
+/// parentheses removed, or — for a reference conditional, which javac types together with
+/// the enclosing call (JLS 15.25) — each operand with parentheses removed. `null`
+/// operands fit any reference target and are left out.
+fn poly_adapt_operands(arg: &ast::Expr) -> Option<Vec<ast::Expr>> {
+    let top = paren_transparent(arg)?;
+    let ast::Expr::ConditionalExpr(cond) = &top else {
+        return Some(vec![top]);
+    };
+    let mut operands = Vec::new();
+    for arm in [cond.then_expr(), cond.else_expr()].into_iter().flatten() {
+        let arm = paren_transparent(&arm)?;
+        if matches!(&arm, ast::Expr::Literal(lit) if lit.kind() == Some(SyntaxKind::NULL_KW)) {
+            continue;
+        }
+        operands.push(arm);
+    }
+    Some(operands)
 }
 
 /// 没有写明类型实参的菱形构造 `new Foo<>(..)`（匿名类除外）。它在调用上下文里是多态
@@ -4715,11 +4749,15 @@ impl InferCtx<'_> {
                     // Only adapt generic method invocations without written type arguments:
                     // a call with explicit type arguments and a `new` expression have their
                     // types fixed, adapting them to the bound would rewrite types javac
-                    // also accepts
-                    let ast::Expr::MethodCall(inner) = arg else {
+                    // also accepts. Parentheses are transparent, and a reference conditional
+                    // contributes each of its generic-invocation operands (`null` operands
+                    // fit any reference target): javac types such an argument together with
+                    // this call (JLS 15.25, 18.5.1), so the operand's own type variables
+                    // stay free
+                    let Some(operands) = poly_adapt_operands(arg) else {
                         continue;
                     };
-                    if inner.type_arg_list().is_some() || !is_retargetable(arg) {
+                    if operands.is_empty() || !is_retargetable(arg) {
                         continue;
                     }
                     let formal = call.formal_param_ty(idx);
@@ -4751,43 +4789,83 @@ impl InferCtx<'_> {
                     if first.contains_unknown() || is_subtype(db, self.platform, first, &target) {
                         continue;
                     }
-                    let Some(subst) = self.poly_call_adapt(arg, first, &target, 0) else {
-                        continue;
-                    };
-                    // The adapted argument type is its own return type substituted with the
-                    // re-aim: unsatisfied positions take the value the target requires, the
-                    // other positions keep their first-pass values (they are not in the
-                    // substitution). Back off when the result still has a type parameter
-                    // left (javac could not infer it either)
-                    let Some(Resolution::Method(method)) = inner
-                        .name_ref()
-                        .and_then(|name| self.result.resolution(name.syntax().text_range()))
-                    else {
-                        continue;
-                    };
-                    let method = *method;
-                    let sig = method_sig(db, method);
-                    let mut subst = subst;
-                    if let Ty::Class(ret_class, ret_args) = &sig.ret {
-                        if let Some(Ty::Class(_, first_args)) =
-                            crate::subtype::find_super(db, self.platform, first, *ret_class)
-                        {
-                            if ret_args.len() == first_args.len() {
-                                for (arg, first_arg) in ret_args.iter().zip(first_args.iter()) {
-                                    if let Ty::TypeParam(param) = arg {
-                                        if !subst.contains(*param) {
-                                            subst.insert(*param, (*first_arg).clone());
+                    // Every operand must adapt, and the adapted types must agree (javac
+                    // infers the conditional's type from them). The adapted operand type is
+                    // its own return type substituted with the re-aim: unsatisfied positions
+                    // take the value the target requires, the other positions keep their
+                    // first-pass values (they are not in the substitution). Back off when a
+                    // result still has a type parameter left (javac could not infer it
+                    // either)
+                    let adapted: Option<Ty> = 'operands: {
+                        let mut refined_ty: Option<Ty> = None;
+                        for operand in &operands {
+                            let ast::Expr::MethodCall(inner) = operand else {
+                                break 'operands None;
+                            };
+                            if inner.type_arg_list().is_some() {
+                                break 'operands None;
+                            }
+                            let Some(Resolution::Method(method)) =
+                                inner.name_ref().and_then(|name| {
+                                    self.result.resolution(name.syntax().text_range())
+                                })
+                            else {
+                                break 'operands None;
+                            };
+                            let sig = method_sig(db, *method);
+                            let Some(operand_ty) =
+                                self.result.type_of(operand.syntax().text_range())
+                            else {
+                                break 'operands None;
+                            };
+                            if operand_ty.contains_unknown()
+                                || is_subtype(db, self.platform, operand_ty, &target)
+                            {
+                                break 'operands None;
+                            }
+                            let Some(subst) = self.poly_call_adapt(operand, operand_ty, &target, 0)
+                            else {
+                                break 'operands None;
+                            };
+                            let mut subst = subst;
+                            if let Ty::Class(ret_class, ret_args) = &sig.ret {
+                                if let Some(Ty::Class(_, first_args)) = crate::subtype::find_super(
+                                    db,
+                                    self.platform,
+                                    operand_ty,
+                                    *ret_class,
+                                ) {
+                                    if ret_args.len() == first_args.len() {
+                                        for (arg, first_arg) in
+                                            ret_args.iter().zip(first_args.iter())
+                                        {
+                                            if let Ty::TypeParam(param) = arg {
+                                                if !subst.contains(*param) {
+                                                    subst.insert(*param, (*first_arg).clone());
+                                                }
+                                            }
                                         }
                                     }
                                 }
                             }
+                            let candidate = sig.ret.subst(&subst);
+                            if candidate.contains_unknown()
+                                || candidate.mentions_params_where(&|_| true)
+                            {
+                                break 'operands None;
+                            }
+                            match &refined_ty {
+                                None => refined_ty = Some(candidate),
+                                Some(prev) if *prev == candidate => {}
+                                Some(_) => break 'operands None,
+                            }
                         }
-                    }
-                    let refined_ty = sig.ret.subst(&subst);
-                    if refined_ty == *first
-                        || refined_ty.contains_unknown()
-                        || refined_ty.mentions_params_where(&|_| true)
-                    {
+                        refined_ty
+                    };
+                    let Some(refined_ty) = adapted else {
+                        continue;
+                    };
+                    if refined_ty == *first {
                         continue;
                     }
                     refined[idx] = Arg::Ty(refined_ty);
@@ -6072,7 +6150,28 @@ impl InferCtx<'_> {
         if depth >= MAX_POLY_ADAPT_DEPTH {
             return None;
         }
-        let ast::Expr::MethodCall(call) = expr else {
+        // Parentheses are transparent: `(call)` adapts exactly like the call itself
+        let expr = paren_transparent(expr)?;
+        // A reference conditional in an invocation context is itself a poly expression
+        // (JLS 15.25): javac types every reference operand against the target, so the
+        // argument adapts when each operand does. A conditional with a primitive operand
+        // is a standalone numeric/boolean conditional and keeps its first-pass type
+        if let ast::Expr::ConditionalExpr(cond) = &expr {
+            for arm in [cond.then_expr(), cond.else_expr()].into_iter().flatten() {
+                let arm = paren_transparent(&arm)?;
+                let arm_ty = self.result.type_of(arm.syntax().text_range())?;
+                if arm_ty.is_primitive() {
+                    return None;
+                }
+                if matches!(&arm, ast::Expr::Literal(lit) if lit.kind() == Some(SyntaxKind::NULL_KW))
+                {
+                    continue;
+                }
+                self.poly_call_adapt(&arm, arm_ty, target, depth)?;
+            }
+            return Some(Subst::empty());
+        }
+        let ast::Expr::MethodCall(call) = &expr else {
             return None;
         };
         // JLS 15.12: with written type arguments (`List.<Book>of(b)`) it is not a poly expression

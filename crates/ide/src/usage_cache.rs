@@ -100,7 +100,9 @@ impl UsageCache {
         };
         let reusable = cached.filter(|_| edits.iter().all(|edit| !self.outline_changed(db, edit)));
         let references = match reusable {
-            Some(cached) if edits.is_empty() => cached.to_vec(),
+            // This result already reflects every edit. Storing it again would
+            // copy it a second time and could evict other cached entries.
+            Some(cached) if edits.is_empty() => return cached.to_vec(),
             Some(cached) => {
                 let files: Vec<SourceFile> = edits.iter().map(|edit| edit.file).collect();
                 let ids: Vec<_> = files.iter().map(|file| file.file_id(db)).collect();
@@ -142,6 +144,15 @@ impl UsageCache {
     fn store(&self, def: &Definition, references: &[Reference], seen: usize) {
         let mut state = self.0.lock().unwrap();
         let cost = references.len() + ENTRY_COST;
+        // Replacement must be charged only for its new size, not both sizes.
+        if let Some(old) = state.entries.remove(def) {
+            state.cost -= old.references.len() + ENTRY_COST;
+        }
+        // An individual result larger than the cache cannot be retained.
+        // Dropping unrelated entries would not make it fit.
+        if cost > MAX_COST {
+            return;
+        }
         if state.cost + cost > MAX_COST {
             state.entries.clear();
             state.cost = 0;
@@ -152,9 +163,7 @@ impl UsageCache {
             references: references.into(),
             seen,
         };
-        if let Some(old) = state.entries.insert(def.clone(), entry) {
-            state.cost -= old.references.len() + ENTRY_COST;
-        }
+        state.entries.insert(def.clone(), entry);
     }
 }
 
@@ -346,6 +355,87 @@ class Far {
                 }
             }
         }
+    }
+
+    #[test]
+    fn warm_hits_and_replacements_preserve_other_entries_within_budget() {
+        use super::{Reference, UsageCache, ENTRY_COST, MAX_COST};
+        use ide_db::search::ReferenceKind;
+
+        let project = Project::new();
+        let analysis = project.host.analysis(WindowScope::All);
+        analysis
+            .with_db(|db| {
+                let platform = hir::Platform::of_workspace(db);
+                let base =
+                    hir::Definition::Class(hir::lookup_class(db, platform, "p/Base").unwrap());
+                let child =
+                    hir::Definition::Class(hir::lookup_class(db, platform, "p/Child").unwrap());
+                let cache = UsageCache::default();
+                let reference = Reference {
+                    file_id: FileId(0),
+                    range: syntax::TextRange::empty(0.into()),
+                    kind: ReferenceKind::Read,
+                };
+                let refs = vec![reference; MAX_COST / 2 - ENTRY_COST - 1];
+                cache.store(&base, &refs, 0);
+                cache.store(&child, &refs, 0);
+                let expected_cost = 2 * (refs.len() + ENTRY_COST);
+                assert_eq!(cache.references_with_docs(db, &base), refs);
+                {
+                    let state = cache.0.lock().unwrap();
+                    assert_eq!(state.entries.len(), 2, "warm hit must not evict child");
+                    assert_eq!(state.cost, expected_cost);
+                }
+                cache.store(&base, &refs[..refs.len() - 1], 0);
+                let state = cache.0.lock().unwrap();
+                assert_eq!(state.entries.len(), 2, "replacement still fits");
+                assert_eq!(state.cost, expected_cost - 1);
+                assert!(state.entries.contains_key(&child));
+            })
+            .unwrap();
+    }
+
+    #[test]
+    fn oversized_results_do_not_discard_other_cached_results() {
+        use super::{Reference, UsageCache, ENTRY_COST, MAX_COST};
+        use ide_db::search::ReferenceKind;
+
+        let project = Project::new();
+        project
+            .host
+            .analysis(WindowScope::All)
+            .with_db(|db| {
+                let platform = hir::Platform::of_workspace(db);
+                let base =
+                    hir::Definition::Class(hir::lookup_class(db, platform, "p/Base").unwrap());
+                let child =
+                    hir::Definition::Class(hir::lookup_class(db, platform, "p/Child").unwrap());
+                let cache = UsageCache::default();
+                let reference = Reference {
+                    file_id: FileId(0),
+                    range: syntax::TextRange::empty(0.into()),
+                    kind: ReferenceKind::Read,
+                };
+                cache.store(&base, &[reference], 0);
+                cache.store(&child, &[reference], 0);
+                let oversized = vec![reference; MAX_COST - ENTRY_COST + 1];
+                cache.store(&base, &oversized, 0);
+                {
+                    let state = cache.0.lock().unwrap();
+                    assert_eq!(state.entries.len(), 1);
+                    assert!(state.entries.contains_key(&child));
+                    assert_eq!(state.cost, 1 + ENTRY_COST);
+                }
+                // A result that fits by itself but not alongside other entries
+                // still triggers the original full-cache eviction policy.
+                cache.store(&base, &oversized[..MAX_COST - ENTRY_COST], 0);
+                let state = cache.0.lock().unwrap();
+                assert_eq!(state.entries.len(), 1);
+                assert!(state.entries.contains_key(&base));
+                assert_eq!(state.cost, MAX_COST);
+            })
+            .unwrap();
     }
 
     /// 编辑方法体之后只看编辑过的文件，不再核对别的文件的语法树。

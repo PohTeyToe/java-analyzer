@@ -205,6 +205,16 @@ impl ClassPath {
         self.content_keys == other.content_keys && self.content_keys.iter().all(Option::is_some)
     }
 
+    /// Whether this class path was built from the same containers and their files have not changed since.
+    /// Compares the stamps that [`same_files`](ClassPath::same_files) compares, before anything is built.
+    pub fn is_built_from(&self, containers: &[Arc<dyn ClassContainer>]) -> bool {
+        let same = |(key, container): (&Option<u64>, &Arc<dyn ClassContainer>)| {
+            key.is_some() && *key == cache::content_key(container.as_ref())
+        };
+        self.content_keys.len() == containers.len()
+            && self.content_keys.iter().zip(containers).all(same)
+    }
+
     // 同一个父类型名、同一个被遮蔽的类名在各个容器里各读出一份字符串；改用表里已有的键
     // （`SmolStr` 克隆只增加引用计数），重复的那份随即释放。查表本来就要做，不多查一次。
     fn add_summaries(&mut self, container_idx: u32, summaries: Vec<ClassSummary>) {
@@ -417,6 +427,9 @@ impl ClassPath {
             .containers
             .iter()
             .zip(map_containers(&self.containers, |c| {
+                if !c.may_have_resource(entries) {
+                    return Vec::new();
+                }
                 entries
                     .iter()
                     .enumerate()
@@ -680,6 +693,40 @@ mod tests {
         assert_eq!(contents, ["one-b", "two-b", "one-a", "two-a"]);
         assert!(path.has_any_resource(&["missing".into(), "b".into()]));
         assert!(!path.has_any_resource(&["missing".into()]));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn batched_resources_of_jars_follow_a_replaced_jar() {
+        use std::io::Write;
+        let dir = std::env::temp_dir().join(format!("ja-jar-resources-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let write = |jar: &str, entry: &str, text: &str| {
+            let mut zip = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+            zip.start_file(entry, zip::write::SimpleFileOptions::default())
+                .unwrap();
+            zip.write_all(text.as_bytes()).unwrap();
+            let new = dir.join("new");
+            std::fs::write(&new, zip.finish().unwrap().into_inner()).unwrap();
+            std::fs::rename(new, dir.join(jar)).unwrap();
+        };
+        write("one.jar", "META-INF/a.json", "one");
+        write("two.jar", "META-INF/b.json", "two");
+        let mut path = ClassPath::default();
+        for jar in ["one.jar", "two.jar"] {
+            path = path.with_container(Arc::new(JarContainer::new(dir.join(jar))));
+        }
+        let read = || -> Vec<String> {
+            path.read_resources_many(&["META-INF/a.json"])
+                .into_iter()
+                .map(|(_, bytes)| String::from_utf8(bytes).unwrap())
+                .collect()
+        };
+        assert_eq!(read(), ["one"]);
+        write("two.jar", "META-INF/a.json", "new two");
+        assert_eq!(read(), ["one", "new two"]);
+        write("one.jar", "META-INF/b.json", "new one");
+        assert_eq!(read(), ["new two"]);
         std::fs::remove_dir_all(dir).unwrap();
     }
 

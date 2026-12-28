@@ -2,6 +2,7 @@
 //! （Java 21 起是错误）、`implements` / 接口 `extends` 里重复写同一个接口、接口的 default 方法覆盖
 //! `Object` 的 `toString()` / `hashCode()`。
 
+use rustc_hash::{FxHashMap, FxHashSet};
 use syntax::{
     ast::{self, AstNode},
     SyntaxKind, SyntaxNode, TextRange,
@@ -32,6 +33,7 @@ pub(crate) fn type_declaration_diagnostics(view: &View<'_>, out: &mut Vec<Diagno
             unused: false,
         })
     };
+    let mut local_names = FxHashMap::default();
     for node in view.nodes() {
         match node.kind() {
             SyntaxKind::COMPILATION_UNIT => {
@@ -66,10 +68,37 @@ pub(crate) fn type_declaration_diagnostics(view: &View<'_>, out: &mut Vec<Diagno
                 if !interfaces {
                     continue;
                 }
+                let mut types = node.children().filter_map(ast::Type::cast).peekable();
+                let Some(first) = types.next() else {
+                    continue;
+                };
+                if types.peek().is_none() {
+                    continue;
+                }
                 let mut seen = Vec::new();
-                for ty in node.children().filter_map(ast::Type::cast) {
+                let mut seen_interfaces = Vec::new();
+                for ty in std::iter::once(first).chain(types) {
                     let text = normalized(ty.syntax());
-                    if seen.contains(&text) && !wrong_kind.contains(&ty.syntax().text_range()) {
+                    // JLS 8.1.5 / 9.1.3: direct interfaces must have distinct
+                    // declarations, even with different qualifications or type arguments.
+                    let class = view
+                        .sema
+                        .resolve_type(file, &ty)
+                        .as_class()
+                        .filter(|&class| {
+                            hir::class_header(db, class).is_some_and(|d| d.is_interface())
+                        });
+                    let repeated_interface = class.is_some_and(|class| {
+                        if seen_interfaces.contains(&class) {
+                            true
+                        } else {
+                            seen_interfaces.push(class);
+                            false
+                        }
+                    });
+                    if (seen.contains(&text) || repeated_interface)
+                        && !wrong_kind.contains(&ty.syntax().text_range())
+                    {
                         push(
                             ty.syntax().text_range(),
                             DiagnosticCode::InvalidSupertype,
@@ -95,8 +124,75 @@ pub(crate) fn type_declaration_diagnostics(view: &View<'_>, out: &mut Vec<Diagno
                     );
                 }
             }
+            SyntaxKind::CLASS_DECL
+            | SyntaxKind::INTERFACE_DECL
+            | SyntaxKind::ENUM_DECL
+            | SyntaxKind::RECORD_DECL
+            | SyntaxKind::ANNOTATION_TYPE_DECL => {
+                if let Some((range, name)) = local_type_redeclaration(&node, &mut local_names) {
+                    push(
+                        range,
+                        DiagnosticCode::DuplicateClass,
+                        base_db::tr!(
+                            "局部类型 `{name}` 已在局部作用域中定义",
+                            "Local type `{name}` is already defined in this scope"
+                        ),
+                    );
+                }
+            }
             _ => {}
         }
+    }
+}
+
+/// JLS 6.3 / 6.4.1: a local type cannot redeclare another local type
+/// while its scope is active, except across a nested class declaration.
+/// Each switch statement group is its own local type scope.
+fn local_type_redeclaration(
+    node: &SyntaxNode,
+    seen: &mut FxHashMap<TextRange, FxHashSet<hir::Name>>,
+) -> Option<(TextRange, hir::Name)> {
+    let parent = node.parent()?;
+    if !matches!(parent.kind(), SyntaxKind::BLOCK | SyntaxKind::SWITCH_CASE) {
+        return None;
+    }
+    let name = ast::TypeDecl::cast(node.clone())?.name()?;
+    let text = name.text();
+    if text.is_empty() {
+        return None;
+    }
+
+    // Visit declarations in source order. Only scopes enclosing the declaration
+    // can contain an earlier visible local type; sibling/finished blocks cannot.
+    let duplicate = node
+        .ancestors()
+        .skip(1)
+        .take_while(|ancestor| ancestor.kind() != SyntaxKind::CLASS_BODY)
+        .any(|ancestor| {
+            matches!(ancestor.kind(), SyntaxKind::BLOCK | SyntaxKind::SWITCH_CASE)
+                && seen
+                    .get(&ancestor.text_range())
+                    .is_some_and(|names| names.contains(&text))
+        });
+    seen.entry(parent.text_range())
+        .or_default()
+        .insert(text.clone());
+
+    // The enclosing-type name diagnostic already covers this declaration.
+    if duplicate
+        && !node
+            .ancestors()
+            .skip(1)
+            .filter_map(ast::TypeDecl::cast)
+            .any(|outer| {
+                outer
+                    .name()
+                    .is_some_and(|outer_name| outer_name.text() == text)
+            })
+    {
+        Some((name.syntax().text_range(), text))
+    } else {
+        None
     }
 }
 

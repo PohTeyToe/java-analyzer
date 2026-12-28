@@ -155,6 +155,12 @@ impl<'db> Semantics<'db> {
     }
 
     fn compute_class_of_decl(&self, file: SourceFile, decl: &ast::TypeDecl) -> Option<ClassId> {
+        let binary_name = self.binary_name_of_decl(file, decl)?;
+        Some(hir_def::class_in_file(self.db, file, &binary_name))
+    }
+
+    /// [`Self::class_of_decl`] 的二进制名。只看这个文件：别的文件里增减类时结果不变。
+    pub fn binary_name_of_decl(&self, file: SourceFile, decl: &ast::TypeDecl) -> Option<String> {
         // 自内向外收集名字；中途遇到不是"类体里的成员类"的情况说明是局部类
         let mut names: Vec<Name> = vec![decl.name()?.text()];
         let mut node = decl.syntax().clone();
@@ -170,22 +176,19 @@ impl<'db> Semantics<'db> {
                 _ => return None,
             }
         }
+        let classes = file_scope(self.db, file);
         // 紧凑源文件里的顶层类型是隐式类的成员
-        if let Some(implicit) = self.implicit_class(file) {
-            names.push(Name::new(implicit.binary_name(self.db)));
+        if let Some(implicit) = classes.implicit() {
+            names.push(Name::new(implicit));
         }
         names.reverse();
-        let classes = file_scope(self.db, file);
         let mut binary_name = String::new();
         if !classes.package().is_empty() {
             binary_name.push_str(classes.package());
             binary_name.push('/');
         }
         binary_name.push_str(&names.join("$"));
-        if !classes.contains(&binary_name) {
-            return None;
-        }
-        Some(hir_def::class_in_file(self.db, file, &binary_name))
+        classes.contains(&binary_name).then_some(binary_name)
     }
 
     /// 方法体里声明的类型（局部类，以及局部类的成员类）对应的类。
@@ -451,6 +454,7 @@ impl<'db> Semantics<'db> {
                 a.kind(),
                 SyntaxKind::METHOD_DECL | SyntaxKind::CONSTRUCTOR_DECL | SyntaxKind::CLASS_BODY
             ) || ast::TypeDecl::can_cast(a.kind())
+                || is_record_header(a)
         });
         let scope = match anchor {
             Some(anchor) => {
@@ -506,6 +510,11 @@ impl<'db> Semantics<'db> {
                     if method_node.is_none() {
                         method_node = Some(ancestor.clone());
                     }
+                    continue;
+                }
+                // 组件是记录的成员，看得到类体里的成员类型
+                _ if is_record_header(&ancestor) => {
+                    inside_body = true;
                     continue;
                 }
                 SyntaxKind::CLASS_BODY => {
@@ -985,4 +994,12 @@ impl<'db> Semantics<'db> {
     ) -> Option<ClassId> {
         lookup_any_class(self.db, platform, binary_name)
     }
+}
+
+/// 记录的组件列表。
+fn is_record_header(node: &SyntaxNode) -> bool {
+    node.kind() == SyntaxKind::PARAM_LIST
+        && node
+            .parent()
+            .is_some_and(|parent| parent.kind() == SyntaxKind::RECORD_DECL)
 }

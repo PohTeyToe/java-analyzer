@@ -1,8 +1,11 @@
 //! 查找引用、文档内高亮。
 
 use base_db::{workspace, Db, FileKind, WindowScope};
-use hir::{class_data, AccessorKind, Definition, MethodId, Modifiers};
-use ide_db::search::{references_with_docs_in_file, ReferenceKind};
+use hir::{class_data, AccessorKind, Definition, FieldId, MethodId, Modifiers};
+use ide_db::{
+    search::{references_with_docs_in_file, ReferenceKind},
+    spring_metadata::{MetadataSet, PropertyDecl, PropertyMeta},
+};
 use syntax::TextRange;
 
 use crate::{
@@ -211,6 +214,78 @@ pub(crate) fn find_usages(
         usages,
         complete: !(library && scope == UsagesScope::All),
     })
+}
+
+/// 光标下的成员是 `@ConfigurationProperties` 的配置项时，配置文件里给它赋值的键。
+/// 字段和它的访问器（包括手写的 setter）都算；共享模块里的类也列出依赖它的应用的配置。
+pub(crate) fn config_keys_of(
+    db: &dyn Db,
+    window: WindowScope,
+    position: FilePosition,
+) -> Vec<ReferenceItem> {
+    if !ide_db::spring::workspace_has_spring_config(db) {
+        return Vec::new();
+    }
+    let Some(def) = target_at(db, window, position) else {
+        return Vec::new();
+    };
+    if !matches!(def, Definition::Field(_) | Definition::Method(_)) {
+        return Vec::new();
+    }
+    let Some(source) = def.source(db) else {
+        return Vec::new();
+    };
+    let members: Vec<Definition> = accessor_group(db, &def)
+        .into_iter()
+        .map(|(member, _)| member)
+        .chain(written_setter_field(db, &def))
+        .collect();
+    let binds = |property: &PropertyMeta| match property.decl {
+        Some(PropertyDecl::Field(field)) => members.contains(&Definition::Field(field)),
+        Some(PropertyDecl::Setter(setter)) => members.contains(&Definition::Method(setter)),
+        None => false,
+    };
+    let module = crate::spring_config::workspace_module(db, source.file.file_id(db));
+    let set = MetadataSet::load(db, hir::Platform::of_file(db, source.file));
+    let mut res: Vec<ReferenceItem> = set
+        .properties()
+        .into_iter()
+        .filter(|property| binds(property))
+        .flat_map(|property| ide_db::spring::matching_properties(db, module, &property.name))
+        .map(|key| ReferenceItem {
+            file_id: key.file_id,
+            range: key.key_range,
+            access: AccessKind::Write,
+            kind: UsageKind::Unknown,
+            is_write: true,
+            is_declaration: false,
+        })
+        .collect();
+    res.sort_by_key(|item| (item.file_id, item.range.start()));
+    res.dedup_by_key(|item| (item.file_id, item.range));
+    res
+}
+
+/// 手写的 `setMaxPoolSize(…)` 赋值的字段 `maxPoolSize`：配置项记在字段上。
+fn written_setter_field(db: &dyn Db, def: &Definition) -> Option<Definition> {
+    let Definition::Method(method) = def else {
+        return None;
+    };
+    let data = class_data(db, method.class)?;
+    let setter = data.methods.get(method.idx as usize)?;
+    let property = setter.name.strip_prefix("set")?;
+    if setter.params.len() != 1 || setter.flags.is_static() {
+        return None;
+    }
+    let wanted = ide_db::spring::canonical(property);
+    let idx = data
+        .fields
+        .iter()
+        .position(|f| !f.flags.is_static() && ide_db::spring::canonical(&f.name) == wanted)?;
+    Some(Definition::Field(FieldId {
+        class: method.class,
+        idx: idx as u32,
+    }))
 }
 
 fn references_of(

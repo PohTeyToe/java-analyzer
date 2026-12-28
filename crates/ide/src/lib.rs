@@ -341,8 +341,9 @@ impl AnalysisHost {
         }
         let suspend = |db: &mut RootDatabase, suspend: bool| {
             base_db::suspend_parse_lru(db, suspend);
+            hir::suspend_lru(db, suspend);
             ide_db::imports::suspend_import_positions_lru(db, suspend);
-            ide_diagnostics::suspend_used_identifiers_lru(db, suspend);
+            ide_diagnostics::suspend_lru(db, suspend);
         };
         suspend(&mut self.db, true);
         salsa::Database::trigger_lru_eviction(&mut self.db);
@@ -939,7 +940,11 @@ impl Analysis {
                 &self.usages,
                 position,
                 include_declaration,
-            ),
+            )
+            .map(|mut refs| {
+                refs.extend(references::config_keys_of(db, self.scope, position));
+                refs
+            }),
         })
     }
 
@@ -978,7 +983,13 @@ impl Analysis {
                 position,
                 scope,
                 include_declaration,
-            ),
+            )
+            .map(|mut found| {
+                found
+                    .usages
+                    .extend(references::config_keys_of(db, self.scope, position));
+                found
+            }),
         })
     }
 

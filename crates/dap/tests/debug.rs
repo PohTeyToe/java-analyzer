@@ -1138,6 +1138,149 @@ public class Main {
 }
 
 #[test]
+fn evaluate_variable_arity_overload_specificity() {
+    let jdk = require_jdk!();
+    let dir = temp_dir("varargs-overload-specificity");
+    let source = dir.join("src/demo/Main.java");
+    let cases = [
+        "numeric()",
+        "numeric(1)",
+        "numeric(1, 2, 3)",
+        "numeric(1L)",
+        "numeric(new int[] {1, 2})",
+        "numeric(new long[] {1, 2})",
+        "prefix(1)",
+        "prefix(1, 2)",
+        "prefix(1, 2L)",
+        "prefix(1, 2, 3)",
+        "prefixReverse(1)",
+        "prefixReverse(1, 2)",
+        "reference()",
+        "reference(\"a\")",
+        "reference(\"a\", \"b\")",
+        "reference(new Object())",
+        "phase(1)",
+        "phase(1, 2)",
+        "new Choice().value",
+        "new Choice(1, 2).value",
+        "new Choice(1L).value",
+        "cold()",
+        "initializations",
+        "matrix()",
+        "matrix(new String[] {\"a\"}, new String[] {\"b\"})",
+        "matrix(new Object[] {new Object()})",
+        "primitiveArrays()",
+        "primitiveArrays(new int[] {1}, new int[] {2})",
+    ];
+    let declarations = r#"package demo;
+public class Main {
+    static int calls = 0, initializations = 0;
+    static class ColdBase { static { initializations++; } }
+    static class ColdDerived extends ColdBase { static { initializations++; } }
+    static int cold(ColdBase... x) { calls++; return 130 + x.length; }
+    static int cold(ColdDerived... x) { calls++; return 140 + x.length; }
+    static int numeric(long... x) { calls++; return 10 + x.length; }
+    static int numeric(int... x) { calls++; return 20 + x.length; }
+    static int prefix(long... x) { calls++; return 30 + x.length; }
+    static int prefix(int n, int... x) { calls++; return 40 + x.length; }
+    static int prefixReverse(int n, int... x) { calls++; return 40 + x.length; }
+    static int prefixReverse(long... x) { calls++; return 30 + x.length; }
+    static int reference(Object... x) { calls++; return 50 + x.length; }
+    static int reference(String... x) { calls++; return 60 + x.length; }
+    static int matrix(Object[]... x) { calls++; return 150 + x.length; }
+    static int matrix(String[]... x) { calls++; return 160 + x.length; }
+    static int primitiveArrays(Object... x) { calls++; return 170 + x.length; }
+    static int primitiveArrays(int[]... x) { calls++; return 180 + x.length; }
+    static int phase(Integer n) { calls++; return 70; }
+    static int phase(int... x) { calls++; return 80 + x.length; }
+    static int ambiguous(int... x) { calls++; return 90; }
+    static int ambiguous(int n, int... x) { calls++; return 91; }
+    static int unrelated(String... x) { calls++; return 92; }
+    static int unrelated(Integer... x) { calls++; return 93; }
+    static class Choice {
+        int value;
+        Choice(long... x) { calls++; value = 100 + x.length; }
+        Choice(int... x) { calls++; value = 110 + x.length; }
+    }
+    public static void main(String[] args) {
+        System.out.println("breakpoint"); // stop
+"#;
+    let mut text = declarations.to_owned();
+    for expression in cases {
+        text.push_str(&format!("System.out.println({expression});\n"));
+    }
+    text.push_str("}\n}\n");
+    write(&source, &text);
+    let out = dir.join("out");
+    javac(&jdk, &out, &[&source]);
+    let oracle = Command::new(tool(&jdk, "java"))
+        .arg("-cp")
+        .arg(&out)
+        .arg("demo.Main")
+        .output()
+        .unwrap();
+    assert!(oracle.status.success(), "{:?}", oracle.stderr);
+    let oracle = String::from_utf8(oracle.stdout).unwrap();
+    let expected: Vec<_> = oracle.lines().skip(1).collect();
+    assert_eq!(expected.len(), cases.len());
+
+    let mut client = Client::start();
+    client.request("launch", json!({"mainClass":"demo.Main", "projectRoot":dir, "classPaths":[out], "javaExec":java(&jdk)}));
+    client.wait_event("initialized");
+    client.request(
+        "setBreakpoints",
+        json!({"source":{"path":source}, "breakpoints":[{"line":line_of(&text,"// stop")}]}),
+    );
+    client.request("configurationDone", json!({}));
+    let thread = client.wait_stopped("breakpoint");
+    let (frame, _, _, _) = client.top_frame(thread);
+    let mut failures = Vec::new();
+    for (expression, expected) in cases.into_iter().zip(expected) {
+        let response = client.response(
+            "evaluate",
+            json!({"expression":expression,"frameId":frame,"context":"watch"}),
+        );
+        if response["success"] != json!(true) || response["body"]["result"] != json!(expected) {
+            failures.push(format!("{expression}: {response}; javac/JVM: {expected}"));
+        }
+    }
+    let calls = client.evaluate(frame, "calls");
+    for expression in ["ambiguous(1)", "ambiguous(1, 2)", "unrelated()"] {
+        let response = client.response(
+            "evaluate",
+            json!({"expression":expression,"frameId":frame,"context":"watch"}),
+        );
+        if response["success"] != json!(false)
+            || !response["message"]
+                .as_str()
+                .is_some_and(|s| s.contains("ambiguous"))
+            || client.evaluate(frame, "calls") != calls
+        {
+            failures.push(format!(
+                "{expression}: {response}; must not invoke an ambiguous overload"
+            ));
+        }
+    }
+    client.request("continue", json!({"threadId":thread}));
+    client.wait_event("terminated");
+    client.finish();
+    // The same ambiguous expressions are rejected by the real compiler.
+    for expression in ["ambiguous(1)", "ambiguous(1, 2)", "unrelated()"] {
+        let invalid = format!("{declarations}System.out.println({expression});\n}}\n}}\n");
+        write(&source, &invalid);
+        let result = Command::new(tool(&jdk, "javac"))
+            .arg("-d")
+            .arg(&out)
+            .arg(&source)
+            .output()
+            .unwrap();
+        assert!(!result.status.success(), "javac accepted {expression}");
+    }
+    std::fs::remove_dir_all(&dir).ok();
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+#[test]
 fn evaluate_method_calls_operators_and_conditions() {
     let jdk = require_jdk!();
     let dir = temp_dir("evaluate");
@@ -1443,6 +1586,181 @@ fn evaluate_fields_use_the_static_type() {
     client.wait_event("terminated");
     client.finish();
     std::fs::remove_dir_all(&dir).ok();
+}
+
+/// Receiver casts select the declaration before JVM virtual dispatch.
+#[test]
+fn evaluate_explicit_receiver_cast_selects_methods_like_java() {
+    let jdk = require_jdk!();
+    let dir = temp_dir("receiver-cast");
+    let source = dir.join("src/demo/ReceiverCast.java");
+    let out = dir.join("out");
+    let expressions = [
+        "((Base) child).pick(\"x\")",
+        "((Base) child).pick((String) \"x\")",
+        "((Child) child).pick(\"x\")",
+        "child.pick(\"x\")",
+        "((Base) child).hidden()",
+        "((Child) child).hidden()",
+        "Base.hidden()",
+        "Child.hidden()",
+        "((Base) null).hidden()",
+        "((Base) next()).hidden()",
+        "calls",
+        "((Contract) child).pick(\"x\")",
+        "((Contract) child).run()",
+        "((Base) child).run()",
+        "((Child) child).run()",
+        "((Contract) child).hashCode()",
+        "((Object) child).hashCode()",
+        "((Object) text).hashCode()",
+        "((Object) \"abc\").hashCode()",
+        "((CharSequence) text).length()",
+        "((CharSequence) \"abc\").length()",
+        "((String) text).length()",
+        "((Base) (Child) child).hidden()",
+        "((java.lang.Object) child).equals(child)",
+        "((Contract) child).equals(child)",
+        "((Object) strings).hashCode() == strings.hashCode()",
+        "((Object[]) strings).hashCode() == strings.hashCode()",
+        "((Cloneable) strings).hashCode() == strings.hashCode()",
+        "Contract.staticOnly()",
+        "Child.staticOnly()",
+    ];
+    // Use fixed hashCode values for user classes; compare array identity
+    // hashes within a single expression, not between JVMs.
+    let mut program = r#"package demo;
+public class ReceiverCast {
+    static int calls;
+    interface Contract {
+        int pick(Object value);
+        default int run() { return 40; }
+        static int staticOnly() { return 50; }
+    }
+    static class Base implements Contract {
+        public int pick(Object value) { return 1; }
+        public int run() { return 41; }
+        public int hashCode() { return 77; }
+        static int hidden() { return 10; }
+    }
+    static class Child extends Base {
+        public int pick(Object value) { return 2; }
+        public int pick(String value) { return 3; }
+        public int run() { return 42; }
+        public int hashCode() { return 78; }
+        static int hidden() { return 20; }
+        static int staticOnly() { calls++; return 60; }
+        int childOnly() { calls++; return 70; }
+    }
+    static Child next() { calls++; return new Child(); }
+    public static void main(String[] args) {
+        Child child = new Child();
+        String text = "abc";
+        String[] strings = {text};
+        System.out.println("stop");
+"#
+    .to_owned();
+    let line = program.lines().count();
+    for expr in expressions {
+        program.push_str(&format!("        System.out.println({expr});\n"));
+    }
+    program.push_str("    }\n}\n");
+    write(&source, &program);
+    javac(&jdk, &out, &[&source]);
+    let oracle = Command::new(java(&jdk))
+        .args(["-cp", out.to_str().unwrap(), "demo.ReceiverCast"])
+        .output()
+        .unwrap();
+    assert!(oracle.status.success());
+    let stdout = String::from_utf8(oracle.stdout).unwrap();
+    let expected: Vec<_> = stdout.lines().skip(1).collect();
+    assert_eq!(expected.len(), expressions.len());
+
+    let invalid = [
+        "((Base) child).childOnly()",
+        "((Contract) child).staticOnly()",
+        "((Object) text).length()",
+        "((Object) \"abc\").length()",
+    ];
+    let invalid_source = dir.join("invalid/demo/ReceiverCast.java");
+    let invalid_statements = invalid
+        .iter()
+        .map(|expr| format!("System.out.println({expr});"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    write(
+        &invalid_source,
+        &program.replace("System.out.println(\"stop\");", &invalid_statements),
+    );
+    std::fs::create_dir_all(dir.join("invalid-out")).unwrap();
+    let result = Command::new(tool(&jdk, "javac"))
+        .args(["-encoding", "UTF-8", "-XDrawDiagnostics"])
+        .arg("-d")
+        .arg(dir.join("invalid-out"))
+        .arg(&invalid_source)
+        .output()
+        .unwrap();
+    let errors = String::from_utf8_lossy(&result.stderr);
+    assert!(
+        !result.status.success()
+            && errors
+                .lines()
+                .filter(|line| line.contains("compiler.err."))
+                .count()
+                == invalid.len(),
+        "{errors}"
+    );
+
+    let mut client = Client::start();
+    client.request(
+        "launch",
+        json!({
+            "mainClass": "demo.ReceiverCast", "projectRoot": dir,
+            "classPaths": [out], "javaExec": java(&jdk),
+        }),
+    );
+    client.wait_event("initialized");
+    client.request(
+        "setBreakpoints",
+        json!({
+            "source": {"path": source}, "breakpoints": [{"line": line}]
+        }),
+    );
+    client.request("configurationDone", json!({}));
+    let thread = client.wait_stopped("breakpoint");
+    let (frame, _, _, _) = client.top_frame(thread);
+    let mut mismatches = Vec::new();
+    for (expression, expected) in expressions.into_iter().zip(expected) {
+        let response = client.response(
+            "evaluate",
+            json!({"expression": expression, "frameId": frame, "context": "watch"}),
+        );
+        let actual = response["body"]["result"].as_str().unwrap_or("<error>");
+        if actual != expected {
+            mismatches.push(format!(
+                "{expression}: JVM {expected}, DAP {actual} ({})",
+                response["message"]
+            ));
+        }
+    }
+    for expr in invalid {
+        let response = client.response(
+            "evaluate",
+            json!({"expression": expr, "frameId": frame, "context": "watch"}),
+        );
+        if response["success"] != json!(false) {
+            mismatches.push(format!("javac rejected {expr}, DAP accepted it"));
+        }
+    }
+    // One call to next() and one valid Child.staticOnly() above.
+    if client.evaluate(frame, "calls") != "2" {
+        mismatches.push("invalid method executed, or receiver was evaluated twice".to_owned());
+    }
+    client.request("continue", json!({"threadId": thread}));
+    client.wait_event("terminated");
+    client.finish();
+    std::fs::remove_dir_all(&dir).ok();
+    assert!(mismatches.is_empty(), "{}", mismatches.join("\n"));
 }
 
 const LOADER_JAVA: &str = r#"package demo;
@@ -1758,6 +2076,142 @@ fn evaluate_field_through_null_does_not_initialize_the_class() {
     client.wait_event("terminated");
     client.finish();
     std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn direct_array_creation_does_not_initialize_component_classes() {
+    let jdk = require_jdk!();
+    let dir = temp_dir("passive-array-components");
+    let source = dir.join("src/demo/Main.java");
+    let text = r#"package demo;
+public class Main {
+    static String trace = "";
+    static WarmArray[] existing = new WarmArray[1];
+    static int length() { trace += "l"; return 2; }
+    static int boom() { trace += "b"; throw new IllegalStateException(); }
+    public static void main(String[] args) {
+        System.out.println("breakpoint"); // stop
+    }
+}
+class WarmArray { static { Main.trace += "w"; } static int value = 5; }
+class Cold { static { Main.trace += "c"; } static int value = 1; }
+class Multi { static { Main.trace += "m"; } static int value = 2; }
+class Partial { static { Main.trace += "p"; } }
+class Init { static { Main.trace += "i"; } }
+class Negative { static { Main.trace += "n"; } }
+class Throwing { static { Main.trace += "t"; } }
+class Active { static { Main.trace += "a"; } int value = 3; }
+class ColdInit { static { Main.trace += "z"; } }
+class Nested { static class Element { static { Main.trace += "e"; } } }
+"#;
+    write(&source, text);
+    let out = dir.join("out");
+    javac(&jdk, &out, &[&source]);
+    let mut client = Client::start();
+    client.request("launch", json!({"mainClass":"demo.Main", "projectRoot":dir, "classPaths":[out], "javaExec":java(&jdk)}));
+    client.wait_event("initialized");
+    client.request(
+        "setBreakpoints",
+        json!({"source":{"path":source}, "breakpoints":[{"line":line_of(text,"// stop")}]}),
+    );
+    client.request("configurationDone", json!({}));
+    let thread = client.wait_stopped("breakpoint");
+    let (frame, _, _, _) = client.top_frame(thread);
+    let cases = [
+        ("new WarmArray[0].length", true, "0", ""),
+        ("new WarmArray[1].length", true, "1", ""),
+        ("new Cold[length()].length", true, "2", "l"),
+        ("new Multi[2][3][4][0].length", true, "2", "l"),
+        ("(new Multi[2][3][4][0])[1][2][3].length", true, "0", "l"),
+        ("(new Multi[2][3][4][0])[1][2].length", true, "4", "l"),
+        ("new Partial[2][].length", true, "2", "l"),
+        ("(new Partial[2][])[0] == null", true, "true", "l"),
+        ("(new Partial[4][3][])[1][2] == null", true, "true", "l"),
+        ("new Init[] { null, null }.length", true, "2", "l"),
+        (
+            "(new Init[][] { { null }, {}, { null, null }})[2].length",
+            true,
+            "2",
+            "l",
+        ),
+        (
+            "Init[][][].class.getName()",
+            true,
+            "\"[[[Ldemo.Init;\"",
+            "l",
+        ),
+        (
+            "new Negative[-1][length()]",
+            false,
+            "NegativeArraySizeException",
+            "ll",
+        ),
+        (
+            "new Throwing[boom()]",
+            false,
+            "IllegalStateException",
+            "llb",
+        ),
+        ("new Nested.Element[0].length", true, "0", "llb"),
+        ("new Active[0].length", true, "0", "llb"),
+        ("new Active().value", true, "3", "llba"),
+        ("Cold.value", true, "1", "llbac"),
+        ("Multi.value", true, "2", "llbacm"),
+        ("new int[2][3].length", true, "2", "llbacm"),
+        ("(new int[8][3])[7].length", true, "3", "llbacm"),
+        (
+            "new ColdInit[] { new ColdInit() }.length",
+            true,
+            "1",
+            "llbacmz",
+        ),
+    ];
+    let mut failures = Vec::new();
+    for (expression, success, expected, trace) in cases {
+        let response = client.response(
+            "evaluate",
+            json!({"expression":expression,"frameId":frame,"context":"watch"}),
+        );
+        let actual = if response["success"] == json!(true) {
+            &response["body"]["result"]
+        } else {
+            &response["message"]
+        };
+        let observed_trace = client.evaluate(frame, "trace");
+        if response["success"] != json!(success)
+            || !actual.as_str().is_some_and(|s| {
+                if success {
+                    s == expected
+                } else {
+                    s.contains(expected)
+                }
+            })
+            || observed_trace != format!("\"{trace}\"")
+        {
+            failures.push(format!("{expression}: {response}, trace={observed_trace}; expected {expected}, trace={trace}"));
+        }
+    }
+    for expression in ["new int[][length()]", "new int[length()] {1}", "new int[]"] {
+        let response = client.response(
+            "evaluate",
+            json!({"expression":expression,"frameId":frame,"context":"watch"}),
+        );
+        if response["success"] != json!(false) || client.evaluate(frame, "trace") != "\"llbacmz\"" {
+            failures.push(format!(
+                "{expression}: {response}; malformed dimensions must not evaluate length()"
+            ));
+        }
+    }
+    assert_eq!(client.evaluate(frame, "WarmArray.value"), "5");
+    for _ in 0..3 {
+        assert_eq!(client.evaluate(frame, "new WarmArray[1].length"), "1");
+        assert_eq!(client.evaluate(frame, "trace"), "\"llbacmzw\"");
+    }
+    client.request("continue", json!({"threadId":thread}));
+    client.wait_event("terminated");
+    client.finish();
+    std::fs::remove_dir_all(&dir).ok();
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
 
 #[test]
@@ -5854,4 +6308,185 @@ interface Face {
     client.finish();
     std::fs::remove_dir_all(&dir).ok();
     assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+/// Explicit reference casts determine overload selection even when the JVM
+/// value has a more specific runtime class (or is null).
+#[test]
+fn evaluate_explicit_reference_cast_selects_java_overload() {
+    let jdk = require_jdk!();
+    let dir = temp_dir("cast-overload");
+    let source = dir.join("src/demo/CastOverload.java");
+    let out = dir.join("out");
+    let expressions = [
+        "pick((Object) text)",
+        "pick((CharSequence) text)",
+        "pick((String) text)",
+        "pick(((Object) text))",
+        "pick((Object) \"value\")",
+        "pick((CharSequence) \"value\")",
+        "pick((String) \"value\")",
+        "pick((Object) null)",
+        "pick((CharSequence) null)",
+        "pick((String) null)",
+        "pick(text)",
+        "pick(\"value\")",
+        "pick(null)",
+        "number((Number) integer)",
+        "number((Object) integer)",
+        "number((Integer) integer)",
+        "number((int) integer)",
+        "number(integer)",
+        "array((Object) strings)",
+        "array((Object[]) strings)",
+        "array((Cloneable) strings)",
+        "array((String[]) strings)",
+        "array((Object[]) null)",
+        "array((Cloneable) null)",
+        "array(strings)",
+        "new Choice((Object) text).kind",
+        "new Choice((CharSequence) \"value\").kind",
+        "new Choice((Object) null).kind",
+        "new Choice(text).kind",
+        "pick((Object) (CharSequence) text)",
+        "pick((CharSequence) (Object) text)",
+        "number((Number) null)",
+        "number((Integer) null)",
+        "number((Object) 7)",
+        "array((int[][][]) null)",
+        "join((Object) strings)",
+        "join((Object[]) strings)",
+        "join((Object[]) null)",
+        "join((Object) null)",
+        "join(strings)",
+        "new Choice((CharSequence) null).kind",
+        "pick((Object) next())",
+        "calls",
+    ];
+    let mut program = r#"package demo;
+public class CastOverload {
+    static int calls;
+    static String next() { calls++; return "value"; }
+    static int pick(Object x) { return 1; }
+    static int pick(CharSequence x) { return 2; }
+    static int pick(String x) { return 3; }
+    static int number(Object x) { return 4; }
+    static int number(Number x) { return 5; }
+    static int number(Integer x) { return 6; }
+    static int number(int x) { return 7; }
+    static int array(Object x) { return 8; }
+    static int array(Cloneable x) { return 9; }
+    static int array(Object[] x) { return 10; }
+    static int array(String[] x) { return 11; }
+    static int join(Object... items) { return items == null ? -1 : items.length; }
+    static int exclusive(String value) { calls++; return 99; }
+    static class Choice {
+        int kind;
+        Choice(Object x) { kind = 12; }
+        Choice(CharSequence x) { kind = 13; }
+        Choice(String x) { kind = 14; }
+    }
+    public static void main(String[] args) {
+        String text = "value";
+        Integer integer = 7;
+        String[] strings = {text, "other"};
+        System.out.println("stop");
+"#
+    .to_owned();
+    let line = program.lines().count();
+    for expr in expressions {
+        program.push_str(&format!("        System.out.println({expr});\n"));
+    }
+    program.push_str("    }\n}\n");
+    write(&source, &program);
+    javac(&jdk, &out, &[&source]);
+    let oracle = Command::new(java(&jdk))
+        .args(["-cp", out.to_str().unwrap(), "demo.CastOverload"])
+        .output()
+        .unwrap();
+    assert!(oracle.status.success());
+    let stdout = String::from_utf8(oracle.stdout).unwrap();
+    let expected: Vec<_> = stdout.lines().skip(1).collect();
+    assert_eq!(expected.len(), expressions.len());
+
+    let invalid = [
+        "exclusive((Object) text)",
+        "exclusive((Object) null)",
+        "exclusive((CharSequence) \"value\")",
+    ];
+    let invalid_source = dir.join("invalid/demo/CastOverload.java");
+    std::fs::create_dir_all(dir.join("invalid-out")).unwrap();
+    for expr in invalid {
+        let invalid_program = program.replace(
+            "System.out.println(\"stop\");",
+            &format!("System.out.println({expr});"),
+        );
+        write(&invalid_source, &invalid_program);
+        let result = Command::new(tool(&jdk, "javac"))
+            .args(["-encoding", "UTF-8", "-XDrawDiagnostics"])
+            .arg("-d")
+            .arg(dir.join("invalid-out"))
+            .arg(&invalid_source)
+            .output()
+            .unwrap();
+        assert!(
+            !result.status.success()
+                && String::from_utf8_lossy(&result.stderr)
+                    .contains("compiler.err.cant.apply.symbol"),
+            "unexpected javac result for {expr}: {}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+    }
+
+    let mut client = Client::start();
+    client.request(
+        "launch",
+        json!({
+            "mainClass": "demo.CastOverload", "projectRoot": dir,
+            "classPaths": [out], "javaExec": java(&jdk),
+        }),
+    );
+    client.wait_event("initialized");
+    client.request(
+        "setBreakpoints",
+        json!({
+            "source": {"path": source}, "breakpoints": [{"line": line}]
+        }),
+    );
+    client.request("configurationDone", json!({}));
+    let thread = client.wait_stopped("breakpoint");
+    let (frame, _, _, _) = client.top_frame(thread);
+    let mut mismatches = Vec::new();
+    for (expression, expected) in expressions.into_iter().zip(expected) {
+        let response = client.response(
+            "evaluate",
+            json!({"expression": expression, "frameId": frame, "context": "watch"}),
+        );
+        let actual = response["body"]["result"].as_str().unwrap_or("<error>");
+        if actual != expected {
+            mismatches.push(format!(
+                "{expression}: JVM {expected}, DAP {actual} ({})",
+                response["message"]
+            ));
+        }
+    }
+    // A cast to an incompatible reference type cannot silently invoke a
+    // runtime-only overload. The method must not run for rejected calls.
+    for expr in invalid {
+        let response = client.response(
+            "evaluate",
+            json!({"expression": expr, "frameId": frame, "context": "watch"}),
+        );
+        if response["success"] != json!(false) {
+            mismatches.push(format!("javac rejected {expr}, DAP accepted it"));
+        }
+    }
+    if client.evaluate(frame, "calls") != "1" {
+        mismatches.push("a rejected call executed, or an argument was evaluated twice".to_owned());
+    }
+    client.request("continue", json!({"threadId": thread}));
+    client.wait_event("terminated");
+    client.finish();
+    std::fs::remove_dir_all(&dir).ok();
+    assert!(mismatches.is_empty(), "{}", mismatches.join("\n"));
 }

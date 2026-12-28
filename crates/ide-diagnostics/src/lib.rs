@@ -27,6 +27,7 @@ pub use suppress::suppression_key;
 mod annotation_targets;
 mod annotation_use;
 mod arrays;
+mod assignment;
 mod blank_final;
 mod boxing;
 mod bug_patterns;
@@ -38,6 +39,7 @@ mod diamond;
 mod duplicate_class;
 mod empty_blocks;
 mod flow;
+mod generic_superinterfaces;
 mod ignored_results;
 mod inspections;
 mod jumps;
@@ -546,7 +548,8 @@ pub(crate) fn file_bodies_syntax(db: &dyn Db, file: SourceFile) -> Vec<(BodyId, 
         .collect()
 }
 
-#[salsa::tracked(returns(clone))]
+// 每个文件的体列表：按文件缓存，超过上限的旧文件按 LRU 淘汰，避免大工程所有文件的列表常驻。
+#[salsa::tracked(returns(clone), lru = 256)]
 fn bodies_tracked(db: &dyn Db, file: SourceFile) -> std::sync::Arc<Vec<BodyId>> {
     std::sync::Arc::new(compute_bodies_in_file(db, file))
 }
@@ -1044,8 +1047,9 @@ fn type_names_checkable(db: &dyn Db, file: SourceFile) -> bool {
 }
 
 /// 文件里声明的类型名、类型参数名，以及单类型 import 带进来的名字（解析不了的 import 已经
-/// 单独报过）。每次编辑后重新计算，但方法体里的编辑通常不改变它。
-#[salsa::tracked(returns(clone))]
+/// 单独报过）。每次编辑后重新计算，但方法体里的编辑通常不改变它。按文件 LRU 淘汰，避免
+/// 大工程所有文件的集合常驻。
+#[salsa::tracked(returns(clone), lru = 256)]
 fn known_type_names(db: &dyn Db, file: SourceFile) -> Arc<FxHashSet<String>> {
     let tree = hir::item_tree(db, file);
     let mut known: FxHashSet<String> = tree
@@ -1198,20 +1202,17 @@ fn unresolved_types(view: &View<'_>, out: &mut Vec<Diagnostic>) {
         if known_here {
             continue;
         }
-        // 记录头部的组件类型可以用记录自己继承来的成员类型
-        let inherited_by_decl = node
-            .ancestors()
-            .find_map(ast::TypeDecl::cast)
-            .and_then(|decl| sema.class_of_decl(file, &decl))
-            .is_some_and(|class| hir::member_type(db, class, &name).is_some());
-        if inherited_by_decl {
-            continue;
-        }
         let on_demand = hir::on_demand_import_candidates(db, file, &name);
         // 外围各层类的继承链必须完整，否则名字可能是没解析出来的父类型的成员类型。
         // 类自己的成员类型在类头里不参与解析，所以类头里的名字从外层类查起：否则类头里
         // 解析不了的父类型（`implements Missing`）让自己的继承链不完整，从而永远不报。
-        let mut enclosing = if scope.in_class_header {
+        // 记录的组件也写在类头里
+        let in_header = scope.in_class_header
+            || node
+                .ancestors()
+                .take_while(|n| n.kind() != SyntaxKind::CLASS_BODY)
+                .any(|n| n.kind() == SyntaxKind::RECORD_DECL);
+        let mut enclosing = if in_header {
             scope.class.and_then(|class| hir::outer_class(db, class))
         } else {
             scope.class
@@ -1502,10 +1503,18 @@ pub fn used_identifiers(cu: &ast::CompilationUnit) -> FxHashSet<String> {
     used
 }
 
-/// 暂停（`true`）或恢复 [`used_identifiers_in_file`] 的 LRU 上限（和它属性里的值一致），
+/// 暂停（`true`）或恢复本 crate 所有带 LRU 查询的上限（和各自属性里的值一致），
 /// 见 `ide::AnalysisHost::release_replaced_results`。
-pub fn suspend_used_identifiers_lru(db: &mut dyn Db, suspend: bool) {
-    used_identifiers_in_file::set_lru_capacity(db, if suspend { usize::MAX } else { 64 });
+pub fn suspend_lru(db: &mut dyn Db, suspend: bool) {
+    let cap_64 = if suspend { usize::MAX } else { 64 };
+    let cap_256 = if suspend { usize::MAX } else { 256 };
+    let cap_2048 = if suspend { usize::MAX } else { 2048 };
+    used_identifiers_in_file::set_lru_capacity(db, cap_64);
+    bodies_tracked::set_lru_capacity(db, cap_256);
+    known_type_names::set_lru_capacity(db, cap_256);
+    body_basic::set_lru_capacity(db, cap_2048);
+    body_full::set_lru_capacity(db, cap_2048);
+    may_be_static::suspend_lru(db, suspend);
 }
 
 /// 同 [`used_identifiers`]，按文件缓存：整理 import 的代码操作和未使用 import 的诊断
@@ -2337,6 +2346,9 @@ pub fn whole_file_diagnostics(
 
 /// 默认配置下的诊断（缓存）。语言是缓存键的一部分：不同窗口的同一文件
 /// 不能互相复用已经按另一种界面语言缓存的文案。
+///
+/// 不设 LRU 上限：`workspace/diagnostic` 每次请求都会遍历所有文件，淘汰任意一项都会让
+/// 整个工程重新计算诊断。
 #[salsa::tracked(returns(clone))]
 fn default_diagnostics(
     db: &dyn Db,
@@ -2767,16 +2779,16 @@ fn full_groups(view: &View<'_>, groups: &mut Groups) {
 /// 的起点（见 [`hir::BodyTree`]）。
 ///
 /// 只依赖体所在的成员、外层的声明头和签名级的查询：别的体里的编辑、让这个体挪动位置的编辑
-/// 都不会让它重新执行。
-#[salsa::tracked(returns(clone))]
+/// 都不会让它重新执行。按 LRU 淘汰，避免全工程所有体的检查结果常驻内存。
+#[salsa::tracked(returns(clone), lru = 2048)]
 fn body_basic<'db>(db: &'db dyn Db, key: BodyInLang<'db>) -> BodyChecks {
     with_lang(key.lang(db), || {
         in_body_tree(db, key.body(db), basic_groups)
     })
 }
 
-/// 同 [`body_basic`]，文件没有语法错误时一个体上的全部检查。
-#[salsa::tracked(returns(clone))]
+/// 同 [`body_basic`]，文件没有语法错误时一个体上的全部检查。同样按 LRU 淘汰。
+#[salsa::tracked(returns(clone), lru = 2048)]
 fn body_full<'db>(db: &'db dyn Db, key: BodyInLang<'db>) -> BodyChecks {
     with_lang(key.lang(db), || in_body_tree(db, key.body(db), full_groups))
 }
@@ -4238,6 +4250,40 @@ module java.base {
         assert!(diags.is_empty(), "{diags:?}");
     }
 
+    #[test]
+    fn local_type_redeclarations_respect_lexical_scope() {
+        let diags = check(
+            r#"
+class Main {
+    void same() { class L {} class L {} }
+    void nested() { class N {} { record N(int x) {} } }
+    void lambda() { class B {} Runnable r = () -> { enum B {} }; }
+    void colon(int i) { switch(i) { case 0: class C {} class C {} break; default: break; } }
+    void colonNested(int i) { switch(i) { case 0: class D {} { class D {} } break; default: break; } }
+    void arrow(int i) { switch(i) { case 0 -> { class E {} class E {} } default -> {} } }
+    void tryBlock() { class F {} try { class F {} } finally {} }
+    void sibling() { { class L {} } { class L {} } }
+    void after() { { class L {} } class L {} }
+    void lambdaSibling() { Runnable a = () -> { class L {} }; Runnable b = () -> { class L {} }; }
+    void boundary() { class L {} class Other { class L {} void f() { class L {} } } }
+    void anonymous() { class L {} Object o = new Object() { class L {} void f() { class L {} } }; }
+    void separateCases(int i) { switch(i) { case 0: class L {} break; default: class L {} } }
+    void caseScope(int i) { switch(i) { case 0: class L {} break; default: { class L {} } } class L {} }
+    void arrowSeparate(int i) { switch(i) { case 0 -> { class L {} } default -> { class L {} } } }
+    <T> void typeParameter() { class T {} }
+    { class L {} }
+    { class L {} }
+}
+"#,
+        );
+        let duplicates: Vec<_> = diags
+            .iter()
+            .filter(|(code, _)| *code == DiagnosticCode::DuplicateClass)
+            .map(|(_, text)| text.as_str())
+            .collect();
+        assert_eq!(duplicates, ["L", "N", "B", "C", "D", "E", "F"], "{diags:?}");
+    }
+
     /// 同一个类体里直接声明两个同名字段，javac 报 `already.defined`；嵌套类、匿名类和
     /// 枚举常量的类体各是一个作用域，和外层同名不算。
     #[test]
@@ -4425,6 +4471,47 @@ class Outer {
             .map(|(_, text)| text.as_str())
             .collect();
         assert_eq!(duplicates, ["Outer"], "{diags:?}");
+    }
+
+    #[test]
+    fn member_types_cannot_redeclare_enclosing_type_names() {
+        let diags = check(
+            r#"
+class Outer { class Outer {} }
+interface Contract { interface Contract {} }
+enum Choice { ; enum Choice {} }
+record Value() { record Value() {} }
+@interface Marker { @interface Marker {} }
+class Deep { class Middle { class Deep {} } }
+class NestedLocal { void f() { class Local { class NestedLocal {} } } }
+class Anon { Object x = new Object() { class Anon {} }; }
+enum ConstantBody { A { class ConstantBody {} } }
+class Same {} class Unrelated { class Same {} }
+class Parent { class Inherited {} } class Child extends Parent { class Inherited {} }
+class Siblings { class A { class Shared {} } class B { class Shared {} } }
+class TypeParam { class Nested<TypeParam> {} }
+"#,
+        );
+        let duplicates: Vec<_> = diags
+            .iter()
+            .filter(|(code, _)| *code == DiagnosticCode::DuplicateClass)
+            .map(|(_, text)| text.as_str())
+            .collect();
+        assert_eq!(
+            duplicates,
+            [
+                "Outer",
+                "Contract",
+                "Choice",
+                "Value",
+                "Marker",
+                "Deep",
+                "NestedLocal",
+                "Anon",
+                "ConstantBody"
+            ],
+            "{diags:?}"
+        );
     }
 
     /// #438 / #439：局部类的名字只在声明之后可见。声明之前的引用（`new L()`、`L x`、
@@ -5703,6 +5790,56 @@ class Main<T> {
         assert!(mismatches.is_empty(), "{diags:?}");
     }
 
+    #[test]
+    fn try_with_resources_rewrite_preserves_scope_and_effective_finality() {
+        let diags = check(
+            r#"
+class Main {
+    static class R implements AutoCloseable { public void close() {} }
+    void parenthesized() {
+        R r = new R();
+        try { (r) = new R(); } finally { r.close(); }
+    }
+    void nestedParens() {
+        R r = new R();
+        try { ((r)) = new R(); } finally { r.close(); }
+    }
+    void escapedWrite() {
+        R r = new R();
+        try { \u0072 = new R(); } finally { r.close(); }
+    }
+    void escapedLater() {
+        R r = new R();
+        try { System.out.println(r); } finally { r.close(); }
+        \u0072.close();
+    }
+    void escapedCapturedLater() {
+        R r = new R();
+        try { System.out.println(r); } finally { r.close(); }
+        Runnable x = () -> \u0072.close();
+        x.run();
+    }
+    void ordinary() {
+        R r = new R();
+        try { System.out.println(r); } finally { r.close(); }
+    }
+    void otherWrite() {
+        R other = new R();
+        R r = new R();
+        try { (\u006fther) = new R(); System.out.println(r); }
+        finally { r.close(); }
+        other.close();
+    }
+}
+"#,
+        );
+        let found = diags
+            .iter()
+            .filter(|(code, _)| *code == DiagnosticCode::TryWithResources)
+            .count();
+        assert_eq!(found, 2, "{diags:?}");
+    }
+
     /// JLS 14.20.3：try-with-resources 的资源必须是 `AutoCloseable`。写出来的类型、
     /// 只有 `close()` 但没实现接口的类、`var` 的初值、直接引用变量的资源表达式都要报。
     #[test]
@@ -6841,6 +6978,109 @@ class M {
         );
     }
 
+    #[test]
+    fn annotations_without_target_cannot_annotate_type_uses() {
+        let diags = check(
+            r#"
+import java.util.List;
+import java.util.function.Function;
+import java.lang.annotation.*;
+@interface A {}
+@Retention(RetentionPolicy.RUNTIME) @interface B {}
+@Target(ElementType.TYPE_USE) @interface TU {}
+@java.lang.annotation . Target(ElementType.TYPE_USE) @interface WithSpaces {}
+@A class Main<@A T> {
+    @A String legitimate;
+    List<@A String> one;
+    List<@B String> two;
+    String @A [] three;
+    List<@WithSpaces String> four;
+    List<@TU String> five;
+    <X extends @A Number> void bound() {}
+    void thrown() throws @A Exception {}
+    boolean inst(Object o) { return o instanceof @A String; }
+    Object cast(Object o) { return (@A String)o; }
+    Object create() { return new @A String(); }
+    Object arr() { return new String @A [1]; }
+    Function<String,Integer> ref = @A String::length;
+    record Rec(@A String x) {}
+    void valid(@A String s) { @A String t = s; }
+}
+"#,
+        );
+        let found: Vec<_> = diags
+            .iter()
+            .filter(|(code, _)| *code == DiagnosticCode::AnnotationNotApplicable)
+            .map(|(_, text)| text.as_str())
+            .collect();
+        assert_eq!(
+            found,
+            ["A", "B", "A", "A", "A", "A", "A", "A", "A", "A"],
+            "{diags:?}"
+        );
+    }
+
+    #[test]
+    fn declaration_annotations_cannot_annotate_array_or_varargs_dimensions() {
+        let diags = check(
+            r#"
+import java.lang.annotation.*;
+@interface A {}
+@Target({ElementType.FIELD, ElementType.PARAMETER, ElementType.METHOD}) @interface Decl {}
+@Target(ElementType.TYPE_USE) @interface TU {}
+class Dimensions {
+    String one @A [];
+    String two @Decl [];
+    String ret() @A [] { return null; }
+    void args(String @A ... xs) {}
+    void params(String xs @Decl []) {}
+    Object arr() { return new String @Decl [1]; }
+    String good @TU [];
+    String good2() @TU [] { return null; }
+    void ok(String @TU ... xs) {}
+    Object okarr() { return new String @TU [1]; }
+}
+"#,
+        );
+        let found: Vec<_> = diags
+            .iter()
+            .filter(|(code, _)| *code == DiagnosticCode::AnnotationNotApplicable)
+            .map(|(_, text)| text.as_str())
+            .collect();
+        assert_eq!(found, ["A", "Decl", "A", "A", "Decl", "Decl"], "{diags:?}");
+    }
+
+    #[test]
+    fn receiver_parameters_require_type_use_annotations() {
+        let diags = check(
+            r#"
+import java.lang.annotation.*;
+@interface Plain {}
+@Target(ElementType.PARAMETER) @interface Param {}
+@Target(ElementType.TYPE_USE) @interface TU {}
+@Target({ElementType.PARAMETER,ElementType.TYPE_USE}) @interface Both {}
+class Receivers {
+    void a(@Plain Receivers this) {}
+    void b(@Param Receivers this) {}
+    void c(@TU Receivers this) {}
+    void d(@Both Receivers this) {}
+    void normal(@Plain Receivers r, @Param Receivers s) {}
+    class Inner {
+        Inner(@Plain Receivers Receivers.this) {}
+        Inner(@Param Receivers Receivers.this, int x) {}
+        Inner(@TU Receivers Receivers.this, String x) {}
+    }
+}
+"#,
+        );
+        let found: Vec<_> = diags
+            .iter()
+            .filter(|(code, _)| *code == DiagnosticCode::AnnotationNotApplicable)
+            .map(|(_, text)| text.as_str())
+            .collect();
+        assert_eq!(found, ["Plain", "Param", "Plain", "Param"], "{diags:?}");
+    }
+
     /// #621：`TYPE_PARAMETER` 注解不能用在类型实参或类型参数的上界上。
     #[test]
     fn type_parameter_annotation_in_type_context() {
@@ -7453,6 +7693,63 @@ class Util {
         assert!(illegal.is_empty(), "{diags:?}");
     }
 
+    #[test]
+    fn incompatible_generic_interface_inheritance() {
+        let diags = check(
+            r#"
+interface G<T> {}
+interface A extends G<String> {}
+interface B extends G<Integer> {}
+interface Both extends A, B {}
+abstract class Parent implements G<String> {}
+abstract class Child extends Parent implements B {}
+interface C<T> extends G<T> {}
+interface D<T> extends C<T> {}
+interface Transitive extends D<String>, B {}
+interface Raw extends G {}
+interface RawMix extends Raw, A {}
+interface F<T> extends G<T> {}
+interface H<T> extends G<T> {}
+interface DifferentVariables<T,U> extends F<T>, H<U> {}
+interface RawGeneric<T> extends G<T> {}
+interface IndirectRaw extends RawGeneric, A {}
+interface Lists extends G<java.util.List<String>> {}
+interface IntLists extends G<java.util.List<Integer>> {}
+interface NestedArguments extends Lists, IntLists {}
+interface Same extends G<String> {}
+interface Good extends A, Same {}
+interface SameGeneric<U> extends C<U>, D<U> {}
+interface SameRaw extends Raw, RawGeneric {}
+interface W1 extends G<java.util.List<?>> {}
+interface W2 extends G<java.util.List<? extends Object>> {}
+interface GoodWildcards extends W1, W2 {}
+interface Fixed extends G<String> {}
+interface RawBridge<T> extends Fixed {}
+interface RawThroughNongeneric extends RawBridge, A {}
+interface GoodRawThroughNongeneric extends RawBridge, Raw {}
+"#,
+        );
+        let invalid: Vec<_> = diags
+            .iter()
+            .filter(|(code, _)| *code == DiagnosticCode::InvalidSupertype)
+            .map(|(_, text)| text.as_str())
+            .collect();
+        assert_eq!(
+            invalid,
+            [
+                "Both",
+                "Child",
+                "Transitive",
+                "RawMix",
+                "DifferentVariables",
+                "IndirectRaw",
+                "NestedArguments",
+                "RawThroughNongeneric"
+            ],
+            "{diags:?}"
+        );
+    }
+
     /// `extends` / `implements` 里的类型类别（#264）：`implements` 里写类、接口的 `extends`
     /// 里写类、类的 `extends` 里写接口都要报（javac：`interface expected here` /
     /// `no interface expected here`），继承枚举也要报（javac：`enum classes are not
@@ -7506,6 +7803,46 @@ class W {
                 (&DiagnosticCode::InvalidSupertype, "java.lang.Runnable"),
                 (&DiagnosticCode::InvalidSupertype, "String"),
                 (&DiagnosticCode::InvalidSupertype, "A"),
+            ],
+            "{diags:?}"
+        );
+    }
+
+    #[test]
+    fn repeated_direct_interfaces_use_resolved_type_identity() {
+        let diags = check(
+            r#"
+package p;
+interface I<T> {}
+interface A extends I<String>, p.I<String> {}
+interface B extends I<String>, I<Integer> {}
+abstract class C implements I<String>, p.I<String> {}
+class Holder { interface N {} }
+interface D extends Holder.N, Holder./*comment*/N {}
+class Left { interface Choice {} }
+class Right { interface Choice {} }
+interface Both extends Left.Choice, Right.Choice {}
+interface First extends I<String> {}
+interface Valid extends I<String>, First {}
+class NotInterface {}
+interface InvalidKind extends NotInterface, p.NotInterface {}
+"#,
+        );
+        let mut invalid: Vec<_> = diags
+            .iter()
+            .filter(|(code, _)| *code == DiagnosticCode::InvalidSupertype)
+            .map(|(_, text)| text.as_str())
+            .collect();
+        invalid.sort_unstable();
+        assert_eq!(
+            invalid,
+            [
+                "Holder./*comment*/N",
+                "I<Integer>",
+                "NotInterface",
+                "p.I<String>",
+                "p.I<String>",
+                "p.NotInterface"
             ],
             "{diags:?}"
         );
@@ -13263,6 +13600,52 @@ public @interface SafeVarargs { }
         assert_eq!(messages.len(), 3, "{messages:?}");
     }
 
+    #[test]
+    fn repeated_non_repeatable_type_annotations_are_grouped_by_location() {
+        let diags = invalid_annotation_diags(
+            r#"
+//- /Main.java
+import java.lang.annotation.*;
+import java.util.List;
+@Target(ElementType.TYPE_USE) @interface A {}
+@Target(ElementType.TYPE_USE) @Repeatable(Bs.class) @interface B {}
+@Target(ElementType.TYPE_USE) @interface Bs { B[] value(); }
+@Target(ElementType.TYPE_USE) @java.lang.annotation . Repeatable(SpacedList.class) @interface Spaced {}
+@Target(ElementType.TYPE_USE) @interface SpacedList { Spaced[] value(); }
+@interface NotRepeatable {}
+@NotRepeatable @Target(ElementType.TYPE_USE) @interface C {}
+class Main {
+    List<@A @A String> bad1;
+    String @A @A [] bad2;
+    String @A [] @A [] good1;
+    List<@B @B String> good2;
+    List<@Spaced @Spaced String> spaced;
+    List<@C @C String> customMeta;
+    Object bad3() { return new String @A @A [1]; }
+    Object good3() { return new String @A [1] @A [2]; }
+    String bad4 @A @A [];
+    String good4 @A [] @A [];
+    void bad5(String @A @A ... s) {}
+    void good5(String @A [] @A ... s) {}
+    List<@A String> one;
+    java.util.Map<@A String, @A Integer> separate;
+    <T extends @A @A Number> void bad6() {}
+    List<@A @A ?> bad7;
+    Object bad8(Object o) { return (@A @A String)o; }
+    class Outer { class Inner {} }
+    @A Outer.@A Inner nested;
+}
+//- /Repeatable.java
+package java.lang.annotation;
+public @interface Repeatable { Class<?> value(); }
+"#,
+        );
+        assert_eq!(
+            diags,
+            ["@A", "@A", "@C", "@A", "@A", "@A", "@A", "@A", "@A"]
+        );
+    }
+
     /// #425：同一个声明上重复使用不是 @Repeatable 的注解。
     #[test]
     fn repeated_non_repeatable_annotations() {
@@ -13294,6 +13677,31 @@ public @interface Repeatable { Class<?> value(); }
 "#,
         );
         assert!(diags.is_empty(), "{diags:?}");
+    }
+
+    #[test]
+    fn repeated_annotation_conflicts_with_explicit_container() {
+        let diags = invalid_annotation_diags(
+            r#"
+//- /Main.java
+import java.lang.annotation.Repeatable;
+@Repeatable(As.class) @interface A { int value(); }
+@interface As { A[] value(); }
+@A(1) @A(2) @As({@A(3)}) class Invalid1 {}
+@As({@A(3)}) @A(1) @A(2) class Invalid2 {}
+@A(1) @As({@A(2)}) class Valid1 {}
+@A(1) @A(2) class Valid2 {}
+@As({@A(1),@A(2)}) class Valid3 {}
+class Members {
+    @A(1) @A(2) @As({}) int bad;
+    @A(1) @As({}) int good;
+}
+//- /Repeatable.java
+package java.lang.annotation;
+public @interface Repeatable { Class<?> value(); }
+"#,
+        );
+        assert_eq!(diags, ["@As({@A(3)})", "@As({@A(3)})", "@As({})"]);
     }
 
     /// 注解类型的声明占满整个文件时，它和编译单元的范围相同。
@@ -15187,6 +15595,102 @@ class Main {
         );
         let types = expr_types_at(&fx, &["raw.map(x -> 1)", "raw.next", "raw.value"]);
         assert_eq!(types, ["Object", "Box", "Object"], "{types:?}");
+    }
+
+    #[test]
+    fn raw_member_erasure_survives_nongeneric_bridges() {
+        let fx = fixture(
+            r#"
+import java.util.List;
+import java.util.function.Supplier;
+class G<T> {
+    public T value;
+    public T[] array;
+    public T get() { return value; }
+    public void take(T t) {}
+    public <U> U id(U x) { return x; }
+    public static List<String> names;
+}
+class Fixed extends G<String> {
+    public List<String> fixed() { return null; }
+    public <U> U bridgeId(U x) { return x; }
+    public String own;
+}
+class Raw<T> extends Fixed {}
+class RawChild extends Raw {
+    String badSimple() { return value; }
+    void goodSimple() { value = 1; take(1); }
+}
+class Main {
+    void f(Raw r, Raw<Integer> typed, Fixed fixed, RawChild child) {
+        String bad = r.get();
+        String badField = r.value;
+        String[] badArray = r.array;
+        String badId = r.id("x");
+        r.take(123);
+        r.value = 123;
+        Object v = r.get();
+        Object[] a = r.array;
+        String goodFixed = r.fixed().get(0);
+        String goodBridge = r.bridgeId("x");
+        String goodOwn = r.own;
+        String goodStatic = r.names.get(0);
+        String goodTyped = typed.get();
+        String goodPlain = fixed.get();
+        String badChild = child.get();
+        Object childGood = child.get();
+        G<Integer> unchecked = r;
+        Supplier<Object> goodRef = r::get;
+        Supplier<String> badRef = r::get;
+    }
+}
+interface I<T> { T apply(T t); }
+interface IFixed extends I<String> {}
+interface IRaw<T> extends IFixed {}
+class LambdaControl {
+    IRaw raw = x -> 123;
+    IRaw<Integer> typed = x -> x;
+}
+"#,
+        );
+        let types = expr_types_at(
+            &fx,
+            &[
+                "r.get()",
+                "r.value",
+                "r.array",
+                "r.id(\"x\")",
+                "r.fixed().get(0)",
+                "r.bridgeId(\"x\")",
+                "r.own",
+                "r.names.get(0)",
+                "typed.get()",
+                "fixed.get()",
+                "child.get()",
+            ],
+        );
+        assert_eq!(
+            types,
+            [
+                "Object", "Object", "Object[]", "Object", "String", "String", "String", "String",
+                "String", "String", "Object"
+            ],
+            "{types:?}"
+        );
+        let diags = type_diags(check_fixture(fx));
+        assert_eq!(
+            diags,
+            [
+                (DiagnosticCode::TypeMismatch, "value".into()),
+                (DiagnosticCode::TypeMismatch, "r.get()".into()),
+                (DiagnosticCode::TypeMismatch, "r.value".into()),
+                (DiagnosticCode::TypeMismatch, "r.array".into()),
+                (DiagnosticCode::TypeMismatch, "r.id(\"x\")".into()),
+                (DiagnosticCode::TypeMismatch, "child.get()".into()),
+                (DiagnosticCode::TypeMismatch, "r::get".into()),
+            ],
+            "{diags:?}"
+        );
     }
 
     /// #598：`void.class` 的类型是 `Class<Void>`（`void` 在类字面量里装箱），其它基本类型
@@ -23783,6 +24287,173 @@ class Main {
                 .all(|(code, _)| *code == DiagnosticCode::ArgumentMismatch),
             "{diags:?}"
         );
+        assert!(
+            bad.iter().all(|(_, text)| text.contains("drop")),
+            "{diags:?}"
+        );
+    }
+    /// A protected member accessed from inside an anonymous class body written with a
+    /// diamond is accepted by javac exactly when the anonymous class subclasses the
+    /// member's declaring class (JLS 6.6.2, the implicit-this and super forms): the
+    /// diamond's type arguments need inference, so the lowering does not register such a
+    /// class and its superclass is unknown — the report cannot be concluded. Real shapes
+    /// from kafka-clients: `ConsumerRecords` and `AbstractRecords` return `new
+    /// AbstractIterator<>() { ... return allDone(); }` across packages. A written-out
+    /// receiver (`other.allDone()`) pins the receiver rule and keeps its report, as does a
+    /// package-private member (the package comparison does not need the superclass), and
+    /// an anonymous class with written type arguments is registered and keeps working.
+    #[test]
+    fn protected_access_inside_an_unregistered_anonymous_class_is_not_reported() {
+        let diags = check(
+            r#"
+//- /app/Main.java
+package app;
+
+import base.Base;
+
+class Main {
+    java.util.Iterator<String> ok1() {
+        return new Base<>() {
+            @Override
+            protected String makeNext() {
+                return allDone();
+            }
+        };
+    }
+    java.util.Iterator<String> ok2() {
+        return new Base<>() {
+            @Override
+            protected String makeNext() {
+                return super.allDone();
+            }
+        };
+    }
+    java.util.Iterator<String> ok3() {
+        return new Base<>() {
+            @Override
+            protected String makeNext() {
+                Class<base.Base.Sub> c = base.Base.Sub.class;
+                return c.getSimpleName();
+            }
+        };
+    }
+    java.util.Iterator<String> ok4() {
+        return new Base<String>() {
+            @Override
+            protected String makeNext() {
+                return allDone();
+            }
+        };
+    }
+    java.util.Iterator<String> bad1() {
+        return new Base<>() {
+            @Override
+            protected String makeNext() {
+                Base other = null;
+                return other.allDone();
+            }
+        };
+    }
+    java.util.Iterator<String> bad2() {
+        return new Base<>() {
+            @Override
+            protected String makeNext() {
+                helper();
+                return null;
+            }
+        };
+    }
+}
+
+//- /base/Base.java
+package base;
+
+import java.util.Iterator;
+
+public abstract class Base<T> implements Iterator<T> {
+    public T next() { return makeNext(); }
+    protected abstract T makeNext();
+    protected T allDone() { return null; }
+    void helper() { }
+    protected static class Sub { }
+    public boolean hasNext() { return true; }
+}
+"#,
+        );
+        let inaccessible: Vec<_> = diags
+            .iter()
+            .filter(|(code, _)| *code == DiagnosticCode::InaccessibleMember)
+            .collect();
+        assert_eq!(inaccessible.len(), 1, "{diags:?}");
+        assert!(inaccessible[0].1.contains("allDone"), "{diags:?}");
+    }
+
+    /// A poly-expression wrapper around the argument must not stop the adaptation:
+    /// parentheses are transparent (`(with(-1))` is a poly expression exactly when its
+    /// operand is), and a reference conditional in an invocation context is itself a poly
+    /// expression whose every reference operand is typed against the target (JLS 15.25) —
+    /// so `flag ? with(-1) : null` and `flag ? with(-1) : with(-2)` adapt their operands
+    /// like the bare call does. The first pass pinned the operand's type variable
+    /// standalone (`E = Integer` from `-1`) and reported a false argument-mismatch on
+    /// code javac compiles. Shapes javac rejects must stay reported: a conditional whose
+    /// arm cannot take the target's value (`E extends Number` vs `Object`) and one whose
+    /// arm is a `new` expression that fixes the conditional's own inference.
+    #[test]
+    fn inapplicable_call_adapts_poly_expression_wrappers_around_the_argument() {
+        let diags = check(
+            r#"
+//- /Main.java
+import java.util.Collection;
+import java.util.List;
+
+class Drop {
+    static <T, R extends Collection<T>> R drop(T[] array, int count, R target) { return target; }
+}
+
+class Lists {
+    static <E> List<E> with(E... es) { return null; }
+}
+
+class Nums {
+    static <E extends Number> List<E> nums(E... es) { return null; }
+}
+
+class Main {
+    static Object[] objs() { return null; }
+    Object ok1() {
+        return Drop.drop(objs(), 5, (Lists.with(-1)));
+    }
+    Object ok2() {
+        return Drop.drop(objs(), 5, ((Lists.with(-1))));
+    }
+    Object ok3(boolean flag) {
+        return Drop.drop(objs(), 5, flag ? Lists.with(-1) : null);
+    }
+    Object ok4(boolean flag) {
+        return Drop.drop(objs(), 5, flag ? Lists.with(-1) : Lists.with(-2));
+    }
+    Object bad1(boolean flag) {
+        return Drop.drop(objs(), 5, flag ? Lists.with(-1) : Nums.nums(1));
+    }
+    Object bad2(boolean flag) {
+        return Drop.drop(objs(), 5, flag ? Lists.with(-1) : new java.util.ArrayList<Integer>());
+    }
+    void run() {
+        System.out.println("" + ok1() + ok2() + ok3(true) + ok4(false) + bad1(true) + bad2(true));
+    }
+}
+"#,
+        );
+        let bad: Vec<&(DiagnosticCode, String)> = diags
+            .iter()
+            .filter(|(code, _)| {
+                matches!(
+                    code,
+                    DiagnosticCode::TypeMismatch | DiagnosticCode::ArgumentMismatch
+                )
+            })
+            .collect();
+        assert_eq!(bad.len(), 2, "{diags:?}");
         assert!(
             bad.iter().all(|(_, text)| text.contains("drop")),
             "{diags:?}"

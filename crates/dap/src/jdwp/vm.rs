@@ -80,6 +80,7 @@ const INVOKE_NONVIRTUAL: i32 = 0x02;
 
 /// 类的状态位：已准备好（方法、字段可以查询）
 pub const CLASS_STATUS_PREPARED: i32 = 2;
+const ACC_PUBLIC: i32 = 0x0001;
 const ACC_STATIC: i32 = 0x0008;
 const ACC_FINAL: i32 = 0x0010;
 const ACC_BRIDGE: i32 = 0x0040;
@@ -99,6 +100,10 @@ pub struct MethodInfo {
 }
 
 impl MethodInfo {
+    pub fn is_public(&self) -> bool {
+        self.modifiers & ACC_PUBLIC != 0
+    }
+
     pub fn is_static(&self) -> bool {
         self.modifiers & ACC_STATIC != 0
     }
@@ -327,6 +332,9 @@ pub struct Vm {
     variable_tables: RefCell<HashMap<MethodKey, Rc<Vec<Variable>>>>,
     /// 线程是不是虚拟线程：线程创建后不会变，问过一次就记下
     virtual_threads: RefCell<HashMap<u64, bool>>,
+    // An initialized component cannot become uninitialized. JDWP reference
+    // type IDs are never reused, including after class unloading.
+    initialized_array_leaves: RefCell<HashSet<u64>>,
 }
 
 impl Vm {
@@ -355,6 +363,7 @@ impl Vm {
             line_tables: RefCell::default(),
             variable_tables: RefCell::default(),
             virtual_threads: RefCell::default(),
+            initialized_array_leaves: RefCell::default(),
         })
     }
 
@@ -1039,6 +1048,20 @@ impl Vm {
         w.ref_type(class);
         let data = self.send(cmd::RT_CLASS_LOADER, w.finish())?;
         Reader::new(&data, self.sizes).object()
+    }
+
+    pub(crate) fn array_leaves_known_initialized(&self, arrays: &[u64]) -> bool {
+        let initialized = self.initialized_array_leaves.borrow();
+        !arrays.is_empty() && arrays.iter().all(|id| initialized.contains(id))
+    }
+
+    pub(crate) fn remember_initialized_array_leaves(&self, arrays: &[u64]) {
+        let mut initialized = self.initialized_array_leaves.borrow_mut();
+        // Bound retained IDs from unloaded classes; a miss only rechecks.
+        if initialized.len().saturating_add(arrays.len()) > 256 {
+            initialized.clear();
+        }
+        initialized.extend(arrays.iter().copied());
     }
 
     pub fn is_initialized(&self, class: u64) -> anyhow::Result<bool> {
