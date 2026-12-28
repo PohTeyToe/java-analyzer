@@ -3073,6 +3073,71 @@ class Api {
     }
 }
 
+/// 从 `@ConfigurationProperties` 的字段或 setter 查引用：配置文件里给它赋值的键也算。
+#[test]
+fn references_of_a_configuration_property_include_its_keys() {
+    let java = "package app;\n\nimport org.springframework.boot.context.properties.ConfigurationProperties;\n\n@ConfigurationProperties(prefix = \"db\")\npublic class DbProperties {\n    private Integer maxPoolSize;\n    private Integer minIdle;\n    private Pool pool;\n    public Integer getMaxPoolSize() { return maxPoolSize; }\n    public void setMaxPoolSize(Integer value) { maxPoolSize = value; }\n    public static class Pool { private String name; }\n}\n";
+    let yml = "db:\n  max-pool-size: 20\n  pool:\n    name: main\nother:\n  max-pool-size: 1\n";
+    let project = TempProject::new(&[
+        ("java-analyzer.toml", MANUAL_CONFIG),
+        ("src/app/DbProperties.java", java),
+        (
+            "src/org/springframework/boot/context/properties/ConfigurationProperties.java",
+            CONFIGURATION_PROPERTIES,
+        ),
+        ("src/main/resources/application.yml", yml),
+        (
+            "src/main/resources/application-dev.properties",
+            "db.maxPoolSize=30\n",
+        ),
+    ]);
+    let mut client = Client::start(&project.root, json!({}));
+    let url = project.url("src/app/DbProperties.java");
+    client.notify_raw(
+        lsp_types::notification::DidOpenTextDocument::METHOD,
+        json!({ "textDocument": { "uri": url, "languageId": "java", "version": 1, "text": java } }),
+    );
+    // 每个键所在的文件名和行号
+    let mut keys = |needle: &str, nth: usize| -> Vec<(String, u64)> {
+        let found = client.request_raw(
+            "textDocument/references",
+            json!({
+                "textDocument": { "uri": url },
+                "position": position_of(java, needle, nth, 1),
+                "context": { "includeDeclaration": false },
+            }),
+        );
+        let mut res: Vec<(String, u64)> = found
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|location| {
+                let name = location["uri"].as_str()?.rsplit('/').next()?.to_owned();
+                (!name.ends_with(".java"))
+                    .then(|| (name, location["range"]["start"]["line"].as_u64().unwrap()))
+            })
+            .collect();
+        res.sort();
+        res
+    };
+    let both = vec![
+        ("application-dev.properties".to_owned(), 0),
+        ("application.yml".to_owned(), 1),
+    ];
+    // 工程导入是异步的
+    for () in polling() {
+        if keys("maxPoolSize", 0) == both {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert_eq!(keys("maxPoolSize", 0), both);
+    assert_eq!(keys("setMaxPoolSize", 0), both);
+    assert_eq!(keys("name", 0), [("application.yml".to_owned(), 3)]);
+    assert_eq!(keys("minIdle", 0), []);
+    client.shutdown();
+}
+
 #[test]
 fn spring_config_file_completion_hover_and_diagnostics() {
     let config = "app.ti\n";

@@ -936,6 +936,10 @@ impl Analysis {
             Some(r) => config_file::find_all_refs(db, &r, position.offset, include_declaration),
             None => {
                 references::find_all_refs_cached(db, &self.usages, position, include_declaration)
+                    .map(|mut refs| {
+                        refs.extend(references::config_keys_of(db, position));
+                        refs
+                    })
             }
         })
     }
@@ -963,7 +967,13 @@ impl Analysis {
                     usages,
                     complete: true,
                 }),
-            None => references::find_usages(db, &self.usages, position, scope, include_declaration),
+            None => references::find_usages(db, &self.usages, position, scope, include_declaration)
+                .map(|mut found| {
+                    found
+                        .usages
+                        .extend(references::config_keys_of(db, position));
+                    found
+                }),
         })
     }
 

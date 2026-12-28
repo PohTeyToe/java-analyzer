@@ -334,7 +334,7 @@ fn profile_of(file_name: &str) -> Option<String> {
     (!profile.is_empty()).then(|| profile.to_owned())
 }
 
-fn workspace_module(db: &dyn Db, file_id: FileId) -> Option<ModuleId> {
+pub(crate) fn workspace_module(db: &dyn Db, file_id: FileId) -> Option<ModuleId> {
     match base_db::file_entry(db, file_id)?.kind {
         FileKind::Workspace { module, .. } => module,
         FileKind::Library { .. } => None,
