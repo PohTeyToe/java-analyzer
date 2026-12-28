@@ -3305,9 +3305,10 @@ fn instance_method_edit(
             )));
         }
         let params = erased_params(db, platform, &method_sig(db, method).params);
-        let overrides = crate::navigation::all_subclasses(db, source.class)
-            .iter()
-            .any(|sub| declares_erased(db, *sub, &method_data.name, &params));
+        let overrides =
+            crate::navigation::all_subclasses(db, base_db::WindowScope::All, source.class)
+                .iter()
+                .any(|sub| declares_erased(db, *sub, &method_data.name, &params));
         if overrides {
             return Err(fail(overriding));
         }
@@ -3552,7 +3553,7 @@ fn instance_method_edit(
         let clash = visible_method_params(db, target_platform, target_class, &method_data.name)
             .iter()
             .any(|seen| same_erased_params(db, platform, seen, &params))
-            || crate::navigation::all_subclasses(db, target_class)
+            || crate::navigation::all_subclasses(db, base_db::WindowScope::All, target_class)
                 .iter()
                 .any(|sub| declares_erased(db, *sub, &method_data.name, &params));
         if clash {

@@ -886,7 +886,7 @@ impl Analysis {
     pub fn hover(&self, position: FilePosition) -> Cancellable<Option<RangeInfo<HoverResult>>> {
         self.with_db(|db| match Self::config_file(db, position.file_id) {
             Some(r) => config_file::hover(db, &r, position.offset),
-            None => hover::hover(db, position),
+            None => hover::hover(db, self.scope, position),
         })
     }
 
@@ -901,7 +901,7 @@ impl Analysis {
     ) -> Cancellable<Option<RangeInfo<Vec<NavigationTarget>>>> {
         self.with_db(|db| match Self::config_file(db, position.file_id) {
             Some(r) => config_file::goto_definition(db, &r, position.offset),
-            None => navigation::goto_definition(db, position),
+            None => navigation::goto_definition(db, self.scope, position),
         })
     }
 
@@ -923,7 +923,7 @@ impl Analysis {
         &self,
         position: FilePosition,
     ) -> Cancellable<Option<RangeInfo<Vec<NavigationTarget>>>> {
-        self.with_db(|db| navigation::goto_implementation(db, position))
+        self.with_db(|db| navigation::goto_implementation(db, self.scope, position))
     }
 
     pub fn find_all_refs(
@@ -933,20 +933,29 @@ impl Analysis {
     ) -> Cancellable<Option<Vec<ReferenceItem>>> {
         self.with_db(|db| match Self::config_file(db, position.file_id) {
             Some(r) => config_file::find_all_refs(db, &r, position.offset, include_declaration),
-            None => {
-                references::find_all_refs_cached(db, &self.usages, position, include_declaration)
-            }
+            None => references::find_all_refs_cached(
+                db,
+                self.scope,
+                &self.usages,
+                position,
+                include_declaration,
+            ),
         })
     }
 
     /// 光标下的符号是依赖库里的符号时，它的类和成员名（见 [`LibraryTarget`]）。
     pub fn library_target(&self, position: FilePosition) -> Cancellable<Option<LibraryTarget>> {
-        self.with_db(|db| references::library_target(db, position))
+        self.with_db(|db| references::library_target(db, self.scope, position))
     }
 
     /// 当前各平台的类路径。
     pub fn class_paths(&self) -> Cancellable<Arc<base_db::ClassPaths>> {
         self.with_db(|db| workspace(db).class_paths(db).clone())
+    }
+
+    /// 类路径容器 `container`（全局编号）是否在发起请求的窗口的类路径上。
+    pub fn has_container(&self, container: u32) -> Cancellable<bool> {
+        self.with_db(|db| self.scope.has_container(db, container))
     }
 
     /// 语义查找用法（#181）：访问方式和用法种类，`scope` 可以排除打开的库源码。
@@ -962,7 +971,14 @@ impl Analysis {
                     usages,
                     complete: true,
                 }),
-            None => references::find_usages(db, &self.usages, position, scope, include_declaration),
+            None => references::find_usages(
+                db,
+                self.scope,
+                &self.usages,
+                position,
+                scope,
+                include_declaration,
+            ),
         })
     }
 
@@ -1064,7 +1080,7 @@ impl Analysis {
     }
 
     pub fn incoming_calls(&self, key: &DefKey, from: Option<FileId>) -> Cancellable<Vec<CallItem>> {
-        self.with_db(|db| hierarchy::incoming_calls(db, key_platform(db, from), key))
+        self.with_db(|db| hierarchy::incoming_calls(db, self.scope, key_platform(db, from), key))
     }
 
     pub fn outgoing_calls(&self, key: &DefKey, from: Option<FileId>) -> Cancellable<Vec<CallItem>> {
@@ -1091,7 +1107,7 @@ impl Analysis {
         key: &DefKey,
         from: Option<FileId>,
     ) -> Cancellable<Vec<NavigationTarget>> {
-        self.with_db(|db| hierarchy::subtypes(db, key_platform(db, from), key))
+        self.with_db(|db| hierarchy::subtypes(db, self.scope, key_platform(db, from), key))
     }
 
     /// Pull Members Up 对话框：类、可以上移的成员和父类型。
@@ -1485,7 +1501,7 @@ impl Analysis {
         position: FilePosition,
         kind: CodeLensKind,
     ) -> Cancellable<usize> {
-        self.with_db(|db| code_lens::code_lens_count(db, &self.usages, position, kind))
+        self.with_db(|db| code_lens::code_lens_count(db, self.scope, &self.usages, position, kind))
     }
 
     /// 依赖库里的类在哪里能找到源码。

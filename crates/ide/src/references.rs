@@ -1,6 +1,6 @@
 //! 查找引用、文档内高亮。
 
-use base_db::{workspace, Db, FileKind};
+use base_db::{workspace, Db, FileKind, WindowScope};
 use hir::{class_data, AccessorKind, Definition, MethodId, Modifiers};
 use ide_db::search::{references_with_docs_in_file, ReferenceKind};
 use syntax::TextRange;
@@ -118,19 +118,23 @@ fn reference_access(kind: ReferenceKind, usage: UsageKind) -> AccessKind {
 }
 
 /// 光标下的定义：普通定义，或端点方法映射注解里的路径对应的方法。
-fn target_at(db: &dyn Db, position: FilePosition) -> Option<Definition> {
+fn target_at(db: &dyn Db, window: WindowScope, position: FilePosition) -> Option<Definition> {
     let file = position_file(db, position)?;
     let (_, def) = definition_at(db, file, position.offset).or_else(|| {
         // 端点方法映射注解里的路径：按方法本身查
-        let name = crate::endpoints::method_name_at_literal(db, file, position.offset)?;
+        let name = crate::endpoints::method_name_at_literal(db, window, file, position.offset)?;
         definition_at(db, file, name)
     })?;
     Some(def)
 }
 
 /// 光标下的符号如果是依赖库里的（不在工作区源码里），返回它的类和成员名。
-pub(crate) fn library_target(db: &dyn Db, position: FilePosition) -> Option<LibraryTarget> {
-    let def = target_at(db, position)?;
+pub(crate) fn library_target(
+    db: &dyn Db,
+    window: WindowScope,
+    position: FilePosition,
+) -> Option<LibraryTarget> {
+    let def = target_at(db, window, position)?;
     let (class, member) = match &def {
         Definition::Class(class) => (*class, None),
         Definition::Field(field) => (field.class, def.name(db)),
@@ -150,35 +154,44 @@ pub(crate) fn library_target(db: &dyn Db, position: FilePosition) -> Option<Libr
     })
 }
 
+/// 所有窗口里的引用：重构还没有按窗口筛。
 pub(crate) fn find_all_refs(
     db: &dyn Db,
     position: FilePosition,
     include_declaration: bool,
 ) -> Option<Vec<ReferenceItem>> {
-    find_all_refs_cached(db, &UsageCache::default(), position, include_declaration)
+    find_all_refs_cached(
+        db,
+        WindowScope::All,
+        &UsageCache::default(),
+        position,
+        include_declaration,
+    )
 }
 
 pub(crate) fn find_all_refs_cached(
     db: &dyn Db,
+    window: WindowScope,
     cache: &UsageCache,
     position: FilePosition,
     include_declaration: bool,
 ) -> Option<Vec<ReferenceItem>> {
-    let def = target_at(db, position)?;
-    Some(references_of(db, cache, &def, include_declaration))
+    let def = target_at(db, window, position)?;
+    Some(references_of(db, window, cache, &def, include_declaration))
 }
 
 /// 语义查找用法（#181）：与 [`find_all_refs`] 相同，但带上访问方式和用法种类，
 /// `scope` 可以排除打开的依赖库源码。
 pub(crate) fn find_usages(
     db: &dyn Db,
+    window: WindowScope,
     cache: &UsageCache,
     position: FilePosition,
     scope: UsagesScope,
     include_declaration: bool,
 ) -> Option<FindUsages> {
-    let def = target_at(db, position)?;
-    let mut usages = references_of(db, cache, &def, include_declaration);
+    let def = target_at(db, window, position)?;
+    let mut usages = references_of(db, window, cache, &def, include_declaration);
     if scope == UsagesScope::Sources {
         let files = workspace(db).files(db);
         usages.retain(|item| {
@@ -202,6 +215,7 @@ pub(crate) fn find_usages(
 
 fn references_of(
     db: &dyn Db,
+    window: WindowScope,
     cache: &UsageCache,
     def: &Definition,
     include_declaration: bool,
@@ -234,9 +248,9 @@ fn references_of(
         _ => UsageKind::Unknown,
     };
     let injection_points = crate::beans::injection_points_of(db, def);
-    for (file_id, range) in crate::endpoints::clients_of_method(db, def)
+    for (file_id, range) in crate::endpoints::clients_of_method(db, window, def)
         .into_iter()
-        .chain(crate::endpoints::servers_of_client(db, def))
+        .chain(crate::endpoints::servers_of_client(db, window, def))
         .chain(injection_points)
     {
         res.push(ReferenceItem {
@@ -248,6 +262,16 @@ fn references_of(
             is_declaration: false,
         });
     }
+    // 缓存的结果所有窗口共用，取出来再筛。结果按文件连着排，同一个文件只查一次
+    let mut last = None;
+    res.retain(|item| match last {
+        Some((file_id, visible)) if file_id == item.file_id => visible,
+        _ => {
+            let visible = window.has_usages_in(db, item.file_id);
+            last = Some((item.file_id, visible));
+            visible
+        }
+    });
     if include_declaration {
         res.extend(declaration_item(db, def));
     }
