@@ -2,6 +2,7 @@
 
 mod eclipse;
 mod gradle;
+mod inputs;
 mod jdk;
 mod maven;
 mod maven_output;
@@ -63,6 +64,10 @@ pub fn gradle_reload(root: &Path) -> Result<(), String> {
 /// settings = "/opt/maven/conf/settings.xml"
 /// local_repository = "/data/m2/repository"
 ///
+/// # Optional assumed Spring application profiles (not inferred from runtime configuration).
+/// [spring]
+/// active_profiles = ["dev", "metrics"]
+///
 /// [[module]]
 /// name = "app"
 /// root = "."
@@ -82,8 +87,30 @@ pub fn gradle_reload(root: &Path) -> Result<(), String> {
 pub struct ManualConfig {
     pub jdk: Option<JdkConfig>,
     pub maven: Option<MavenSetup>,
+    /// Kept as a TOML value so an invalid optional assumption does not discard the import config.
+    pub spring: Option<toml::Value>,
     #[serde(rename = "module")]
     pub modules: Vec<ManualModule>,
+}
+
+impl ManualConfig {
+    fn spring_active_profiles(&self) -> Option<Vec<String>> {
+        let values = self.spring.as_ref()?.get("active_profiles")?.as_array()?;
+        let mut profiles: Vec<String> = values
+            .iter()
+            .map(|value| {
+                let name = value.as_str()?;
+                (!name.is_empty()
+                    && name.bytes().all(|c| {
+                        c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-' | b'.' | b'+' | b'@')
+                    }))
+                .then(|| name.to_owned())
+            })
+            .collect::<Option<_>>()?;
+        profiles.sort();
+        profiles.dedup();
+        Some(profiles)
+    }
 }
 
 #[derive(Deserialize, Debug, Clone)]
@@ -519,6 +546,7 @@ fn manual_graph(root: &Path, config: &ManualConfig, messages: &mut Vec<String>) 
             encoding: None,
             replaced_jars: Vec::new(),
             repackaged_jars: Vec::new(),
+            spring_active_profiles: None,
             transitive_dependencies: false,
         });
     }
@@ -632,6 +660,7 @@ fn plain_graph(root: &Path) -> ProjectGraph {
             encoding: None,
             replaced_jars: Vec::new(),
             repackaged_jars: Vec::new(),
+            spring_active_profiles: None,
             transitive_dependencies: false,
         }],
         libraries: Vec::new(),
@@ -830,6 +859,11 @@ fn load_root(
     } else {
         (ProjectKind::Plain, plain_graph(root))
     };
+
+    let profiles = config.spring_active_profiles();
+    for module in &mut graph.modules {
+        module.spring_active_profiles = profiles.clone();
+    }
 
     // 没有显式配置时按工程要求的版本重新挑
     let requested_jdk = if configured {
@@ -1451,8 +1485,7 @@ fn real_path(path: &Path) -> PathBuf {
 /// 把"依赖名为 `group:artifact:version` 的库"改成依赖坐标相同的工作区模块；
 /// 本地仓库里没有、但坐标和另一个根里的模块相同的依赖，补上对那个模块的依赖。
 /// 被链接的模块自己的依赖跟着传递过来（它的 jar 可能没装进本地仓库，传递依赖没有展开）。
-/// 工作区里的是另一个版本时（`versions`：模块目录 → 版本），换掉的 jar 记在 [`ModuleData::replaced_jars`]。
-/// 版本相同时源码才是新的，jar 里多出来的类是已经删掉的，不记。
+/// 换掉的 jar 和是不是另一个版本（`versions`：模块目录 → 版本）记在 [`ModuleData::replaced_jars`]。
 /// 只链接同一个窗口里的模块（`module_windows`：打开各个模块的窗口）。
 fn link_modules_by_coordinates(
     graph: &mut ProjectGraph,
@@ -1507,19 +1540,53 @@ fn link_modules_by_coordinates(
         .iter()
         .map(|lib| lib.jar.to_string_lossy().ends_with("-tests.jar"))
         .collect();
+    let several_windows = module_windows.iter().flatten().any(|window| *window != 0);
+    // 窗口相同的模块共用一份
+    let mut windows: FxHashMap<&[usize], Arc<[base_db::ModuleId]>> = FxHashMap::default();
+    let mut window_of = |own: base_db::ModuleId| {
+        several_windows.then(|| {
+            let shared = windows
+                .entry(&module_windows[own.0 as usize])
+                .or_insert_with(|| {
+                    let ids = (0..module_windows.len() as u32).map(base_db::ModuleId);
+                    let own = &module_windows[own.0 as usize];
+                    ids.filter(|id| {
+                        own.iter()
+                            .all(|w| module_windows[id.0 as usize].contains(w))
+                    })
+                    .collect()
+                });
+            Arc::clone(shared)
+        })
+    };
     for (i, module) in graph.modules.iter_mut().enumerate() {
         for dependency in &mut module.dependencies {
             if let DependencyTarget::Library(lib) = dependency.target {
                 let module_id = base_db::ModuleId(i as u32);
-                let target = library_modules
-                    .get(lib.0 as usize)
-                    .and_then(|targets| targets.iter().find(|t| in_same_window(module_id, **t)));
+                let target = library_modules.get(lib.0 as usize).and_then(|targets| {
+                    let candidates = || targets.iter().filter(|t| in_same_window(module_id, **t));
+                    let wanted = &library_versions[lib.0 as usize];
+                    // A known exact (including normalized SNAPSHOT) version wins before
+                    // the existing coordinate-only source overlay. Keep its fallback
+                    // and tie-breaking unchanged when no exact version is available.
+                    wanted
+                        .as_ref()
+                        .and_then(|wanted| {
+                            candidates()
+                                .find(|t| module_versions[t.0 as usize].as_ref() == Some(wanted))
+                        })
+                        .or_else(|| candidates().next())
+                });
                 if let Some(target) = target {
                     if *target != module_id {
                         let own = &module_versions[target.0 as usize];
                         let wanted = &library_versions[lib.0 as usize];
-                        if own.is_some() && wanted.is_some() && own != wanted {
-                            module.replaced_jars.push(*dependency);
+                        if own.is_some() && wanted.is_some() {
+                            module.replaced_jars.push(base_db::ReplacedJar {
+                                jar: *dependency,
+                                other_version: own != wanted,
+                                window: window_of(module_id),
+                            });
                         }
                         dependency.target = if library_is_tests[lib.0 as usize] {
                             DependencyTarget::ModuleTests(*target)
@@ -1740,6 +1807,10 @@ fn merge_graph(
         .into_iter()
         .map(|module| {
             if let Some(&idx) = paths.modules.get(&module.root) {
+                let existing = &mut into.modules[idx as usize];
+                if existing.spring_active_profiles != module.spring_active_profiles {
+                    existing.spring_active_profiles = None;
+                }
                 return base_db::ModuleId(idx);
             }
             let idx = into.modules.len() as u32;
@@ -2059,6 +2130,7 @@ mod tests {
                 .iter()
                 .map(|jar| ((*jar).clone(), Scope::Compile))
                 .collect(),
+            spring_active_profiles: None,
             transitive_dependencies: false,
         };
         let missing = dir.join("missing.jar");
@@ -2265,6 +2337,7 @@ mod tests {
             encoding: None,
             replaced_jars: Vec::new(),
             repackaged_jars: Vec::new(),
+            spring_active_profiles: None,
             transitive_dependencies: false,
         };
         let jar = |name: &str| LibraryData {
@@ -2370,6 +2443,95 @@ mod tests {
 
     /// `java-analyzer.toml` 手动配置的工程：显式的输出目录、classpath 里的 jar、模块之间的依赖。
     #[test]
+    fn spring_profile_assumptions_are_opt_in_and_invalid_values_do_not_break_import() {
+        let dir = std::env::temp_dir().join(format!("ja-spring-profiles-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        let module = "
+[[module]]
+name = \"app\"
+sources = [\"src\"]
+";
+        let options = LoadOptions {
+            maven_use_cli: false,
+            gradle_allow_run: false,
+            ..LoadOptions::default()
+        };
+        for (spring, expected) in [
+            ("", None),
+            (
+                "[spring]
+active_profiles = [\"prod\", \"dev\", \"prod\"]",
+                Some(vec!["dev".to_owned(), "prod".to_owned()]),
+            ),
+            (
+                "[spring]
+active_profiles = []",
+                Some(Vec::new()),
+            ),
+            (
+                "[spring]
+active_profiles = [\"dev\", 1]",
+                None,
+            ),
+            (
+                "[spring]
+active_profiles = [\"!dev\"]",
+                None,
+            ),
+            (
+                "[spring]
+active_profiles = \"dev\"",
+                None,
+            ),
+            ("spring = 42", None),
+        ] {
+            std::fs::write(dir.join(CONFIG_FILE_NAME), format!("{spring}{module}")).unwrap();
+            let loaded = load_project(&dir, &options);
+            assert_eq!(loaded.kind, ProjectKind::Manual);
+            assert_eq!(loaded.graph.modules.len(), 1);
+            assert_eq!(loaded.graph.modules[0].spring_active_profiles, expected);
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn conflicting_spring_profiles_for_duplicate_modules_are_unknown() {
+        let config = |profile: &str| ModuleData {
+            name: "app".into(),
+            root: PathBuf::from("/project/app"),
+            source_roots: vec![],
+            compilations: Default::default(),
+            language_level: None,
+            test_language_level: None,
+            api_release: None,
+            preview: false,
+            dependencies: vec![],
+            replaced_jars: vec![],
+            repackaged_jars: vec![],
+            output_dirs: vec![],
+            encoding: None,
+            spring_active_profiles: Some(vec![profile.into()]),
+            transitive_dependencies: false,
+        };
+        let graph = |profile: &str| ProjectGraph {
+            modules: vec![config(profile)],
+            ..ProjectGraph::default()
+        };
+        let mut first = graph("dev");
+        let mut paths = MergedPaths::new(&first);
+        merge_graph(&mut first, &mut paths, graph("dev"));
+        assert_eq!(
+            first.modules[0].spring_active_profiles,
+            Some(vec!["dev".into()])
+        );
+        merge_graph(&mut first, &mut paths, graph("prod"));
+        assert_eq!(first.modules[0].spring_active_profiles, None);
+        merge_graph(&mut first, &mut paths, graph("dev"));
+        assert_eq!(first.modules[0].spring_active_profiles, None);
+    }
+
+    #[test]
     fn runtime_class_path_of_manual_modules() {
         let dir = std::env::temp_dir().join(format!("ja-manual-runtime-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -2468,6 +2630,7 @@ mod tests {
             encoding: None,
             replaced_jars: Vec::new(),
             repackaged_jars: Vec::new(),
+            spring_active_profiles: None,
             transitive_dependencies: false,
         };
         let graph = |modules| ProjectGraph {
@@ -2565,6 +2728,7 @@ mod tests {
             encoding: None,
             replaced_jars: Vec::new(),
             repackaged_jars: Vec::new(),
+            spring_active_profiles: None,
             transitive_dependencies: false,
         };
         let dep = |target| Dependency {
@@ -2661,6 +2825,7 @@ mod tests {
             encoding: None,
             replaced_jars: Vec::new(),
             repackaged_jars: Vec::new(),
+            spring_active_profiles: None,
             transitive_dependencies: false,
         };
         let dep = |target| Dependency {
@@ -2698,21 +2863,29 @@ mod tests {
             "lib".to_owned(),
         )];
         let windows = vec![vec![0], vec![0]];
-        // 只有确定工作区里是另一个版本时才记下换掉的 jar
+        // 两边的版本都知道时才记下换掉的 jar
         for (version, replaced) in [
-            (None, false),
-            (Some("${revision}"), false),
-            (Some("1.0-SNAPSHOT"), false),
-            (Some("1.0-20240101.120000-3"), false),
-            (Some("1.1-SNAPSHOT"), true),
+            (None, None),
+            (Some("${revision}"), None),
+            (Some("1.0-SNAPSHOT"), Some(false)),
+            (Some("1.0-20240101.120000-3"), Some(false)),
+            (Some("1.1-SNAPSHOT"), Some(true)),
         ] {
             let mut graph = graph.clone();
             let versions = version.map(|version| (PathBuf::from("/lib"), version.to_owned()));
             let versions = versions.into_iter().collect();
             link_modules_by_coordinates(&mut graph, &coordinates, &[], &versions, &windows);
             let jar = dep(DependencyTarget::Library(LibraryId(0)));
-            let expected = if replaced { vec![jar] } else { Vec::new() };
-            assert_eq!(graph.modules[1].replaced_jars, expected, "{version:?}");
+            let expected = replaced.map(|other_version| base_db::ReplacedJar {
+                jar,
+                other_version,
+                window: None,
+            });
+            assert_eq!(
+                graph.modules[1].replaced_jars,
+                Vec::from_iter(expected),
+                "{version:?}"
+            );
         }
         link_modules_by_coordinates(
             &mut graph,
@@ -2729,6 +2902,95 @@ mod tests {
             graph.modules[1].dependencies[1].target,
             DependencyTarget::Library(LibraryId(1))
         );
+
+        // A matching checkout must win over an earlier different/unknown version.
+        graph.modules[1].dependencies[0].target = DependencyTarget::Library(LibraryId(0));
+        graph.modules.push(module("/lib-exact", Vec::new()));
+        graph.modules.push(module("/lib-unknown", Vec::new()));
+        let mut coordinates = coordinates;
+        coordinates.insert(0, (base_db::ModuleId(3), "com.acme".into(), "lib".into()));
+        coordinates.push((base_db::ModuleId(2), "com.acme".into(), "lib".into()));
+        let versions = [
+            (PathBuf::from("/lib"), "1.1-SNAPSHOT".into()),
+            (PathBuf::from("/lib-exact"), "1.0-20240101.120000-3".into()),
+        ]
+        .into_iter()
+        .collect();
+        for order in [false, true] {
+            let mut coordinates = coordinates.clone();
+            if order {
+                coordinates.reverse();
+            }
+            for tests in [false, true] {
+                let mut graph = graph.clone();
+                if tests {
+                    graph.libraries[0].jar = PathBuf::from("/m2/lib-1.0-SNAPSHOT-tests.jar");
+                    graph.modules[1].dependencies[0].scope = Scope::Test;
+                }
+                let windows = vec![vec![0]; 4];
+                link_modules_by_coordinates(&mut graph, &coordinates, &[], &versions, &windows);
+                let expected = if tests {
+                    DependencyTarget::ModuleTests(base_db::ModuleId(2))
+                } else {
+                    DependencyTarget::Module(base_db::ModuleId(2))
+                };
+                assert_eq!(graph.modules[1].dependencies[0].target, expected);
+                assert_eq!(
+                    graph.modules[1].dependencies[0].scope,
+                    if tests { Scope::Test } else { Scope::Compile }
+                );
+                assert!(!graph.modules[1]
+                    .replaced_jars
+                    .iter()
+                    .any(|jar| jar.other_version));
+            }
+        }
+        // An exact checkout outside this window cannot affect legacy fallback.
+        let mut outside = graph.clone();
+        let windows = vec![vec![0], vec![0], vec![1], vec![1]];
+        link_modules_by_coordinates(&mut outside, &coordinates, &[], &versions, &windows);
+        assert_eq!(
+            outside.modules[1].dependencies[0].target,
+            DependencyTarget::Module(base_db::ModuleId(0))
+        );
+        assert_eq!(
+            outside.modules[1].replaced_jars,
+            [base_db::ReplacedJar {
+                jar: dep(DependencyTarget::Library(LibraryId(0))),
+                other_version: true,
+                window: Some([base_db::ModuleId(0), base_db::ModuleId(1)].into()),
+            }]
+        );
+        // Both unknown and same-version ties still follow original coordinate order.
+        let mut unknown = graph.clone();
+        let windows = vec![vec![0]; 4];
+        link_modules_by_coordinates(
+            &mut unknown,
+            &coordinates,
+            &[],
+            &FxHashMap::default(),
+            &windows,
+        );
+        assert_eq!(
+            unknown.modules[1].dependencies[0].target,
+            DependencyTarget::Module(base_db::ModuleId(3))
+        );
+        let equal = [
+            (PathBuf::from("/lib"), "1.0-SNAPSHOT".into()),
+            (PathBuf::from("/lib-exact"), "1.0-SNAPSHOT".into()),
+        ]
+        .into_iter()
+        .collect();
+        graph.libraries[0].name = "com.acme:lib:1.0-20240202.235959-7".into();
+        link_modules_by_coordinates(&mut graph, &coordinates, &[], &equal, &windows);
+        assert_eq!(
+            graph.modules[1].dependencies[0].target,
+            DependencyTarget::Module(base_db::ModuleId(0))
+        );
+        assert!(!graph.modules[1]
+            .replaced_jars
+            .iter()
+            .any(|jar| jar.other_version));
     }
 
     fn module_deps(graph: &ProjectGraph, name: &str) -> Vec<String> {
@@ -3678,9 +3940,25 @@ mod tests {
         assert_eq!(graph.modules.len(), 2);
         assert_eq!(graph.modules[0].language_level, Some(17));
         assert_eq!(graph.libraries.len(), 1);
-        let roots = graph.modules[0].source_roots.iter();
-        let generated = roots.filter(|root| root.kind == SourceRootKind::Generated);
-        assert_eq!(generated.count(), 2);
+        let roots = &graph.modules[0].source_roots;
+        let generated: Vec<_> = roots
+            .iter()
+            .filter(|root| root.kind.is_generated())
+            .collect();
+        assert_eq!(generated.len(), 2);
+        let main = generated
+            .iter()
+            .find(|root| root.path.ends_with("target/generated-sources/annotations"))
+            .unwrap();
+        let test = generated
+            .iter()
+            .find(|root| {
+                root.path
+                    .ends_with("target/generated-test-sources/test-annotations")
+            })
+            .unwrap();
+        assert!(!main.kind.is_test());
+        assert!(test.kind.is_test());
         assert!(load(&["shared", "target", "shared/lib", "src"]) == graph);
         let _ = std::fs::remove_dir_all(&dir);
     }

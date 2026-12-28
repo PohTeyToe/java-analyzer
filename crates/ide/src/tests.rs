@@ -972,6 +972,7 @@ class Main { Object o = OperationType.CRE$0ATE; OperationType t; }
         encoding: None,
         replaced_jars: Vec::new(),
         repackaged_jars: Vec::new(),
+        spring_active_profiles: None,
         transitive_dependencies: false,
     };
     let project = ProjectGraph {
@@ -1662,6 +1663,7 @@ fn assign_source_roots(fx: &mut Fixture, roots: &[(&str, base_db::SourceRootKind
             encoding: None,
             replaced_jars: Vec::new(),
             repackaged_jars: Vec::new(),
+            spring_active_profiles: None,
             transitive_dependencies: false,
         }],
         ..ProjectGraph::default()
@@ -4396,6 +4398,64 @@ fn assist_inline_variable() {
 }
 
 #[test]
+fn assist_inline_variable_preserves_static_type_and_target_typing() {
+    for (source, expected) in [
+        ("class Main { String pick(Object o) { return \"Object\"; } String pick(String s) { return \"String\"; } String f() { Object v$0 = \"x\"; return pick(v); } }", "pick((Object) \"x\")"),
+        ("class Main { int pick(long x) { return 1; } int pick(int x) { return 2; } int f() { long v$0 = 1; return pick(v); } }", "pick((long) 1)"),
+        ("class Main { int pick(byte x) { return 1; } int pick(int x) { return 2; } int f() { byte v$0 = 1; return pick(v); } }", "pick((byte) 1)"),
+        ("class Main { int pick(double x) { return 1; } int pick(float x) { return 2; } int f() { double v$0 = 1.0f; return pick(v); } }", "pick((double) 1.0f)"),
+        ("class Main { boolean f() { Integer v$0 = 1000; return v == Integer.valueOf(1000); } }", "(Integer) 1000"),
+        ("class Main { int pick(String x) { return 1; } int pick(Integer x) { return 2; } int f() { String v$0 = null; return pick(v); } }", "pick((String) null)"),
+        ("class Main { String f() { Object v$0 = 1; return v.getClass().getName(); } }", "((Object) 1).getClass()"),
+        ("class Main { int pick(Object x) { return 1; } int pick(Main x) { return 2; } int f() { Object v$0 = new Main(); return pick(v); } }", "pick((Object) new Main())"),
+        ("class Box<T> {} class Main { static <T> Box<T> make() { return null; } Box<String> f() { Box<String> v$0 = make(); return v; } }", "return make();"),
+        ("class Box<T> {} class Main { Box<String> f() { Box<String> v$0 = new Box<>(); return v; } }", "return new Box<>();"),
+        ("class Box<T> {} class Main { static <T> Box<T> make() { return null; } Box<String> f() { Box<String> v$0 = (make()); return (v); } }", "return ((make()));"),
+        ("class Box<T> {} class Main { static <T> Box<T> make() { return null; } Box<String> f() { Box<String> v$0 = make(); Box<String> other = v; return other; } }", "other = make();"),
+        ("class Box<T> {} class Main { Box<String> f() { Box<String> other; Box<String> v$0 = new Box<>(); other = v; return other; } }", "other = new Box<>();"),
+        ("class Main { Object f() { Object v$0 = \"x\"; return v; } }", "return \"x\";"),
+        ("class Main { long f() { long v$0 = 1; return v; } }", "return 1;"),
+        ("class Main { Integer f() { Integer v$0 = 1000; return v; } }", "return 1000;"),
+        ("class Main { int f(Integer n) { int v$0 = n; return v; } }", "return n;"),
+    ] {
+        let fx = fixture(source);
+        let text = assist(&fx, "inline_variable").unwrap_or_else(|| panic!("{source}"));
+        assert!(text.contains(expected), "{source}: {text}");
+    }
+    for source in [
+        "class Box<T> {} class Main { static <T> Box<T> make() { return null; } Object f() { Box<String> v$0 = make(); return v; } }",
+        "class Box<T> {} class Main { Object f() { Box<String> v$0 = new Box<>(); return v; } }",
+        "class Box<T> {} class Main { Object f() { Box<String> v$0 = new Box< /* inferred */ >(); return v; } }",
+        "class Box<T> {} class Main { static <T> Box<T> make() { return null; } Object f() { Box<String> v$0 = (make()); return v; } }",
+        "class Box<T> {} class Main { Object f() { Box<String> v$0 = new Box<>(); var other = v; return other; } }",
+        "class Main { boolean f() { Integer v$0 = 1000; return v == v; } }",
+        "class Main { volatile String field; boolean f() { Object v$0 = field; return v == v; } }",
+        "class Main { void side() {} int f(Integer n) { int v$0 = n; side(); return v; } }",
+        "class Main { int f(Integer n, boolean flag) { int v$0 = n; return flag ? v : 0; } }",
+        "class Main { int side() { return 1; } int pick(int a, int b) { return a+b; } int f(Integer n) { int v$0 = n; return pick(side(), v); } }",
+        "class Main { int pick(Object x) { return 1; } int pick(String x) { return 2; } int f() { Object v$0 = \"x\"; { class Object {} return pick(v); } } }",
+        "class Main { boolean f() { String v$0 = \"a\"; return (v + \"b\") == \"ab\"; } }",
+        "class Main { boolean f() { String v$0 = \"a\"; return (v + v) == \"aa\"; } }",
+        "class Main { int pick(int x) { return 1; } int pick(byte x) { return 2; } int f(boolean flag) { int v$0 = 1; return pick(flag ? v : (byte) 2); } }",
+    ] {
+        let fx = fixture(source);
+        assert!(assist(&fx, "inline_variable").is_none(), "{source}");
+    }
+    for source in [
+        "class Main { int pick(int x) { return 1; } int pick(long x) { return 2; } int f() { int v$0 = 1; return pick(v); } }",
+        "class Main { String f() { String v$0 = \"x\"; return v; } }",
+        "class Main { String f() { var v$0 = \"x\"; return v; } }",
+        "class Main { int f() { int v$0 = 1 + 2; return v * v; } }",
+        "class Box<T> {} class Main { Object f() { Box<String> v$0 = new Box<String>(); return v; } }",
+        "class Box<T> {} class Main { static <T> Box<T> make() { return null; } Object f() { Box<String> v$0 = Main.<String>make(); return v; } }",
+        "class Main { boolean f() { final String v$0 = \"a\"; return (v + \"b\") == \"ab\"; } }",
+    ] {
+        let fx = fixture(source);
+        assert!(assist(&fx, "inline_variable").is_some(), "{source}");
+    }
+}
+
+#[test]
 fn assist_inline_variable_keeps_side_effects_once() {
     // 有副作用的初值用了两次、或者用在条件分支里：不能内联
     for body in [
@@ -5036,6 +5096,153 @@ fn assist_extract_single_occurrence_has_no_replace_all_variant() {
 }
 
 #[test]
+fn assist_extract_field_keeps_local_dependent_evaluation_at_the_original_site() {
+    for (source, selected, expected) in [
+        (
+            "class Main {\n    int count;\n    boolean tick(int n) { count++; return n > 0; }\n    boolean f(boolean enabled, int n) { return enabled && tick(n); }\n}\n",
+            "tick(n)",
+            "return enabled && (this.tick = tick(n));",
+        ),
+        (
+            "class Main {\n    int f(int n) {\n        int count = 0;\n        while (n < 3) { n++; count++; }\n        return count;\n    }\n}\n",
+            "n < 3",
+            "while ((this.extracted = n < 3))",
+        ),
+        (
+            "class Main {\n    int sum(int a, int b) { return 10 * a + b; }\n    int f(int n) { return sum(n++, n * 2); }\n}\n",
+            "n * 2",
+            "return sum(n++, (this.extracted = n * 2));",
+        ),
+        (
+            "class Main {\n    int f() { int a = 1, b = a + 1; return b; }\n}\n",
+            "a + 1",
+            "int a = 1, b = (this.extracted = a + 1);",
+        ),
+        (
+            "class Main {\n    static int extracted;\n    static int f(int extracted2, int n) { return n++ + n * 2; }\n}\n",
+            "n * 2",
+            "return n++ + (extracted3 = n * 2);",
+        ),
+        (
+            "class Main {\n    int tick(int n) { return n + 1; }\n    void f(int n) { if (n > 0) tick(n); }\n}\n",
+            "tick(n)",
+            "if (n > 0) this.tick = tick(n);",
+        ),
+        (
+            "class Main {\n    int tick(int n) { return n + 1; }\n    void f(int n) { for (; n < 3; tick(n)) { n++; } }\n}\n",
+            "tick(n)",
+            "for (; n < 3; this.tick = tick(n))",
+        ),
+    ] {
+        let edited = assist_on_selection(source, selected, "extract_field").expect(source);
+        assert!(edited.contains(expected), "{edited}");
+    }
+
+    let source = "class Base { Base(int n) {} }\nclass Main extends Base {\n    Main(int a) { super(a + 1); }\n}\n";
+    assert!(assist_on_selection(source, "a + 1", "extract_field").is_none());
+
+    // A reference/target-typed value must not be moved out of its conditional
+    // context or assigned to a field under a different target type.
+    let source = "class Main {\n    String get(String s) { return s.trim(); }\n    String f(boolean enabled, String s) { return enabled ? get(s) : \"\"; }\n}\n";
+    assert!(assist_on_selection(source, "get(s)", "extract_field").is_none());
+
+    let source = "class Main {\n    String f(String s) { return s.trim(); }\n}\n";
+    assert!(assist_on_selection(source, "s.trim()", "extract_field").is_some());
+
+    let source = "class Main {\n    int base = 3;\n    int f(int a) {\n        int total = a * base;\n        return total;\n    }\n}\n";
+    let edited = assist_on_selection(source, "a * base", "extract_field").unwrap();
+    assert!(
+        edited.contains("this.extracted = a * base;\n        int total = extracted;"),
+        "{edited}"
+    );
+
+    let source =
+        "class Main {\n    int tick(int n) { return n + 1; }\n    void f(int a) { tick(a); }\n}\n";
+    let edited = assist_on_selection(source, "tick(a)", "extract_field").unwrap();
+    assert!(edited.contains("this.tick = tick(a);"), "{edited}");
+}
+
+#[test]
+fn assist_extract_field_preserves_boolean_flow_scope_and_definite_assignment() {
+    let escaping = "class Main { boolean f(boolean enabled, Object o) { return enabled && o instanceof String s && s.length() > 0; } }";
+    assert!(assist_on_selection(escaping, "o instanceof String s", "extract_field").is_none());
+
+    let conditional_write = "class Main { boolean f(boolean enabled, int n) { boolean a; if (enabled && (n > 0 && (a = true))) return a; return false; } }";
+    assert!(
+        assist_on_selection(conditional_write, "n > 0 && (a = true)", "extract_field").is_none()
+    );
+
+    let internal_pattern = "class Main { boolean f(boolean enabled, Object o) { return enabled && (o instanceof String s && s.length() > 0); } }";
+    let edited = assist_on_selection(
+        internal_pattern,
+        "o instanceof String s && s.length() > 0",
+        "extract_field",
+    )
+    .unwrap();
+    assert!(
+        edited.contains("(this.extracted = o instanceof String s && s.length() > 0)"),
+        "{edited}"
+    );
+
+    let initialized = "class Main { boolean f(boolean enabled, int n) { boolean a = false; if (enabled && (n > 0 && (a = true))) return a; return false; } }";
+    let edited = assist_on_selection(initialized, "n > 0 && (a = true)", "extract_field").unwrap();
+    assert!(
+        edited.contains("(this.extracted = n > 0 && (a = true))"),
+        "{edited}"
+    );
+
+    let poly_switch = "class Main { Object take(int x, Object o) { return o; } Object f(int n) { return take(n, switch (n) { case 0 -> 1; default -> 2L; }); } }";
+    // A switch is not independently proven target-free by the assist; do not
+    // guess a new assignment target from the inferred merged branch type.
+    assert!(assist_on_selection(
+        poly_switch,
+        "switch (n) { case 0 -> 1; default -> 2L; }",
+        "extract_field"
+    )
+    .is_none());
+
+    let standalone_switch = "class Main { long f(long lhs, int n) { return lhs + switch (n) { case 0 -> 1; default -> 2L; }; } }";
+    let edited = assist_on_selection(
+        standalone_switch,
+        "switch (n) { case 0 -> 1; default -> 2L; }",
+        "extract_field",
+    )
+    .unwrap();
+    assert!(edited.contains("(this.extracted = switch (n)"), "{edited}");
+
+    let numeric = "class Main { int f(boolean b, int n) { return n + (b ? n : 2); } }";
+    let edited = assist_on_selection(numeric, "b ? n : 2", "extract_field").unwrap();
+    assert!(edited.contains("(this.extracted = b ? n : 2)"), "{edited}");
+}
+
+#[test]
+fn assist_extract_field_does_not_hide_existing_field_bindings() {
+    let source = "class Parent { int extracted3 = 7; }\nclass Main extends Parent {\n    int extracted = 1;\n    int f(int extracted2, int n) { return n * 2; }\n    int other() { return extracted3; }\n}\n";
+    let edited = assist_on_selection(source, "n * 2", "extract_field").unwrap();
+    assert!(edited.contains("this.extracted4 = n * 2;"), "{edited}");
+    assert!(edited.contains("return extracted4;"), "{edited}");
+    assert!(!edited.contains("private int extracted3;"), "{edited}");
+
+    // Whole statement: the original action already qualifies the assignment,
+    // so an otherwise unused parameter does not reserve the field's name.
+    let source = "class Parent { int extracted3 = 7; }\nclass Main extends Parent {\n    int extracted = 1;\n    int getExtracted(int n) { return n * 2; }\n    void f(int extracted2, int n) { getExtracted(n); }\n    int other() { return extracted3; }\n}\n";
+    let edited = assist_on_selection(source, "getExtracted(n)", "extract_field").unwrap();
+    assert!(
+        edited.contains("this.extracted2 = getExtracted(n);"),
+        "{edited}"
+    );
+
+    // The unqualified static assignment must avoid the parameter, inherited
+    // field, and an outer field referenced from another method of the class.
+    let source = "class Parent { static int extracted3 = 7; }\nclass Outer {\n    static int extracted4 = 8;\n    static class Main extends Parent {\n        static int extracted = 1;\n        static int f(int extracted2, int n) { return n++ + n * 2; }\n        static int other() { return extracted3 + extracted4; }\n    }\n}\n";
+    let edited = assist_on_selection(source, "n * 2", "extract_field").unwrap();
+    assert!(
+        edited.contains("return n++ + (extracted5 = n * 2);"),
+        "{edited}"
+    );
+}
+
+#[test]
 fn assist_extract_field_replace_all_occurrences() {
     let source = "class Main {\n    int f() {\n        return size() + size();\n    }\n    int size() { return 1; }\n}\n";
     let text = assist_on_selection_nth(source, "size()", "extract_field", 1).unwrap();
@@ -5656,6 +5863,7 @@ class Main {}
             encoding: None,
             replaced_jars: Vec::new(),
             repackaged_jars: Vec::new(),
+            spring_active_profiles: None,
             transitive_dependencies: false,
         };
         let project = ProjectGraph {
@@ -5740,6 +5948,7 @@ record Pair(int a, int b) {}
             encoding: None,
             replaced_jars: Vec::new(),
             repackaged_jars: Vec::new(),
+            spring_active_profiles: None,
             transitive_dependencies: false,
         }],
         ..ProjectGraph::default()
@@ -6132,6 +6341,7 @@ class App {}
         encoding: None,
         replaced_jars: Vec::new(),
         repackaged_jars: Vec::new(),
+        spring_active_profiles: None,
         transitive_dependencies: false,
     };
     let project = ProjectGraph {
@@ -6280,6 +6490,7 @@ class Main extends spring.Holder {
         encoding: None,
         replaced_jars: Vec::new(),
         repackaged_jars: Vec::new(),
+        spring_active_profiles: None,
         transitive_dependencies: false,
     };
     let project = ProjectGraph {
@@ -6523,6 +6734,7 @@ interface TwoCopies extends Deep<String, String>, ExtDeep<String, String> {}
         encoding: None,
         replaced_jars: Vec::new(),
         repackaged_jars: Vec::new(),
+        spring_active_profiles: None,
         transitive_dependencies: false,
     };
     let project = ProjectGraph {
@@ -8160,6 +8372,7 @@ fn unimported_types_complete_from_the_module_library_version() {
         encoding: None,
         replaced_jars: Vec::new(),
         repackaged_jars: Vec::new(),
+        spring_active_profiles: None,
         transitive_dependencies: false,
     };
     let project = ProjectGraph {
@@ -8380,6 +8593,7 @@ fn nested_types_of_another_library_version_come_last() {
         output_dirs: Vec::new(),
         encoding: None,
         replaced_jars: Vec::new(),
+        spring_active_profiles: None,
         transitive_dependencies: false,
     };
     let project = ProjectGraph {

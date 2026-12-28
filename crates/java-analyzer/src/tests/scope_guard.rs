@@ -86,12 +86,14 @@ const ALLOWED: &[(&str, &[&str])] = &[
         &[
             "hir-def/index.rs::lombok_config_files",
             "hir-def/index.rs::lombok_config_tracked",
-            "hir-def/visibility.rs::is_named_module",
+            "hir-def/visibility.rs::named_modules",
             "hir-def/visibility.rs::visibility_index",
             "ide-db/editorconfig.rs::editorconfig_files",
             "ide-db/editorconfig.rs::java_editorconfig_tracked",
             "ide/assists/package_mismatch.rs::move_file_to_package",
             "ide/beans.rs::module_visibility",
+            // Only checks alternative source roots that contain the injection file.
+            "ide/beans/profiles.rs::application_profiles",
             "ide/extract_superclass.rs::destination_exists",
             "ide/lib.rs::class_stub_outside_class_path",
             "ide/library.rs::source_class_file",

@@ -168,6 +168,244 @@ fn decompile(src: &str, class: &str, debug_info: bool) -> Option<String> {
     Some(text)
 }
 
+/// A constructor receiver remains uninitialized-this across a conditional
+/// argument's normal CFG edges. Recompile the target; the driver is
+/// deliberately not decompiled, so unrelated main-method rendering does
+/// not hide a constructor failure.
+#[test]
+fn decompiles_branching_constructor_arguments() {
+    let src = r#"public class CtorArgs {
+ static String trace = "";
+ final int result;
+ static int mark(int n) { trace += n; return n; }
+ static boolean choose(boolean b) { trace += "C"; return b; }
+ CtorArgs(boolean b) { this(b ? 1 : 2); }
+ CtorArgs(String unused, boolean b) { this(choose(b) ? mark(3) : mark(4)); }
+ CtorArgs(int n) { result = n; }
+ static class Base {
+   final int value;
+   Base(int x) { value = x; }
+ }
+ static class Derived extends Base {
+   Derived(boolean b) { super(b ? mark(6) : mark(7)); }
+ }
+ static class Control {
+   Object selected;
+   Control(boolean b, Object other) { selected = b ? this : other; }
+ }
+}
+"#;
+    let driver = r#"class Driver {
+ public static void main(String[] args) {
+   System.out.println(new CtorArgs(true).result + ":" + new CtorArgs(false).result);
+   CtorArgs.trace = "";
+   System.out.println(new CtorArgs("unused", true).result + ":" + CtorArgs.trace);
+   CtorArgs.trace = "";
+   System.out.println(new CtorArgs("unused", false).result + ":" + CtorArgs.trace);
+   CtorArgs.trace = "";
+   System.out.println(new CtorArgs.Derived(false).value + ":" + CtorArgs.trace);
+   Object other = new Object();
+   CtorArgs.Control first = new CtorArgs.Control(true, other);
+   System.out.println((first.selected == first) + ":" + (new CtorArgs.Control(false, other).selected == other));
+ }
+}
+"#;
+    check_constructor_roundtrip("CtorArgs", src, driver, "1:2\n3:C3\n4:C4\n7:7\ntrue:true\n");
+}
+
+/// Earlier and later argument calls must retain their original order even
+/// though the conditional's branches both forward earlier stack values.
+#[test]
+fn decompiles_constructor_arguments_with_earlier_effects() {
+    let src = r#"public class CtorEarlier {
+ static String trace = "";
+ final int result;
+ static int mark(int n) { trace += n; return n; }
+ static boolean choose(boolean b) { trace += "C"; return b; }
+ CtorEarlier(int n, boolean b) { this(mark(n), choose(b) ? mark(3) : mark(4), mark(5)); }
+ CtorEarlier(int a, int b, int c) { result = a * 100 + b * 10 + c; }
+ static class Base {
+   final int value;
+   Base(int a, int b) { value = a * 10 + b; }
+ }
+ static class Derived extends Base {
+   Derived(boolean b) { super(mark(5), b ? mark(6) : mark(7)); }
+ }
+}
+"#;
+    let driver = r#"class Driver {
+ public static void main(String[] args) {
+   CtorEarlier.trace = "";
+   System.out.println(new CtorEarlier(8, true).result + ":" + CtorEarlier.trace);
+   CtorEarlier.trace = "";
+   System.out.println(new CtorEarlier(9, false).result + ":" + CtorEarlier.trace);
+   CtorEarlier.trace = "";
+   System.out.println(new CtorEarlier.Derived(false).value + ":" + CtorEarlier.trace);
+ }
+}
+"#;
+    check_constructor_roundtrip("CtorEarlier", src, driver, "835:8C35\n945:9C45\n57:57\n");
+}
+
+/// The branches assign a real parameter, not merely forwarding a stack
+/// temporary. Retain the conservative fallback instead of moving those
+/// assignments outside the conditional or emitting statements before this().
+#[test]
+fn constructor_argument_real_local_updates_fail_closed() {
+    let src = r#"public class CtorLocalUpdate {
+ final int value;
+ CtorLocalUpdate(int n, boolean b) { this(b ? ++n : --n); }
+ CtorLocalUpdate(int n) { value = n; }
+}
+"#;
+    let Some(classes) = compile("CtorLocalUpdate.java", src, true) else {
+        return;
+    };
+    let env = MapEnv { classes };
+    let mut stats = DecompileStats::default();
+    let text = decompile_class_text(&env.classes["CtorLocalUpdate"], &env, &mut stats).unwrap();
+    assert_eq!(stats.methods, 2, "{text}");
+    assert_eq!(stats.decompiled, 1, "{text}");
+    assert_eq!(
+        stats.failures.get("不能将构造器参数还原到首条构造器调用"),
+        Some(&1),
+        "{:?}:\n{text}",
+        stats.failures
+    );
+    assert!(
+        text.contains("CtorLocalUpdate(int n, boolean b) { /* 无法反编译："),
+        "{text}"
+    );
+}
+
+/// Recover a one-use branch-local pattern binding as a guarded cast,
+/// preserving the virtual receiver, null behavior and constructor order.
+#[test]
+fn decompiles_constructor_argument_pattern_receiver() {
+    let src = r#"public class PatternCtor {
+ static String trace = "";
+ final int result;
+ final Object source;
+ static class Value {
+   int read() { trace += "B"; return 7; }
+ }
+ static class More extends Value {
+   @Override int read() { trace += "V"; return 8; }
+ }
+ static int fallback() { trace += "F"; return -1; }
+ PatternCtor(Object x, boolean flag) { this(x, flag, x instanceof Value v ? v.read() : fallback()); }
+ PatternCtor(Object x, boolean flag, int value) { source = x; result = value; }
+ static class Base {
+   final int value;
+   Base(int value) { this.value = value; }
+ }
+ static class Derived extends Base {
+   Derived(Object x) { super(x instanceof Value v ? v.read() : fallback()); }
+ }
+}
+"#;
+    let driver = r#"class Driver {
+ public static void main(String[] args) {
+   PatternCtor.trace = "";
+   Object value = new PatternCtor.More();
+   PatternCtor p = new PatternCtor(value, true);
+   System.out.println(p.result+":"+PatternCtor.trace+":"+(p.source==value));
+   PatternCtor.trace = "";
+   p = new PatternCtor(null, false);
+   System.out.println(p.result+":"+PatternCtor.trace+":"+(p.source==null));
+   PatternCtor.trace = "";
+   p = new PatternCtor("other", true);
+   System.out.println(p.result+":"+PatternCtor.trace);
+   PatternCtor.trace = "";
+   System.out.println(new PatternCtor.Derived(new PatternCtor.Value()).value+":"+PatternCtor.trace);
+ }
+}
+"#;
+    check_constructor_roundtrip(
+        "PatternCtor",
+        src,
+        driver,
+        "8:V:true\n-1:F:true\n-1:F\n7:B\n",
+    );
+}
+
+/// Multiple binding uses or a non-parameter scrutinee are deliberately
+/// outside the narrow constructor pattern rewrite.
+#[test]
+fn constructor_argument_pattern_receiver_fails_closed_for_uncertain_bindings() {
+    let src = r#"public class PatternUnsupported {
+ static class Value { int read(){return 7;} }
+ static Object make(){return new Value();}
+ final int result;
+ PatternUnsupported(Object x){ this(x instanceof Value v ? v.read()+v.read() : 0); }
+ PatternUnsupported(boolean unused){ this(make() instanceof Value v ? v.read() : 0); }
+ PatternUnsupported(int value){ result=value; }
+}
+"#;
+    let Some(classes) = compile("PatternUnsupported.java", src, true) else {
+        return;
+    };
+    let env = MapEnv { classes };
+    let mut stats = DecompileStats::default();
+    let text = decompile_class_text(&env.classes["PatternUnsupported"], &env, &mut stats).unwrap();
+    assert_eq!(stats.methods, 6, "{text}");
+    assert_eq!(stats.decompiled, 4, "{text}");
+    assert_eq!(
+        stats.failures.get("不能将构造器参数还原到首条构造器调用"),
+        Some(&2),
+        "{:?}:\n{text}",
+        stats.failures
+    );
+}
+
+fn check_constructor_roundtrip(class: &str, src: &str, driver: &str, expected: &str) {
+    let file = format!("{class}.java");
+    let Some(classes) = compile(&file, &format!("{src}\n{driver}"), true) else {
+        return;
+    };
+    let env = MapEnv { classes };
+    let mut stats = DecompileStats::default();
+    let text = decompile_class_text(&env.classes[class], &env, &mut stats).unwrap();
+    assert!(stats.failures.is_empty(), "{:?}:\n{text}", stats.failures);
+    assert_eq!(stats.methods, stats.decompiled, "{text}");
+    check(&text, &["this(", "super(", " ? "]);
+    let regenerated = compile(&file, &format!("{text}\n{driver}"), true).unwrap();
+    let java_name = format!("java{}", std::env::consts::EXE_SUFFIX);
+    let java = javac().unwrap().with_file_name(java_name);
+    if !java.is_file() {
+        return;
+    }
+    let run = |classes: &HashMap<String, Vec<u8>>| {
+        let dir = std::env::temp_dir().join(format!(
+            "ja-decompiler-ctor-run-{}-{}",
+            std::process::id(),
+            COUNTER.fetch_add(1, Ordering::Relaxed)
+        ));
+        for (name, bytes) in classes {
+            let path = dir.join(format!("{name}.class"));
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, bytes).unwrap();
+        }
+        let result = Command::new(&java)
+            .arg("-cp")
+            .arg(&dir)
+            .arg("Driver")
+            .output()
+            .unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(
+            result.status.success(),
+            "{:?}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        String::from_utf8(result.stdout)
+            .unwrap()
+            .replace("\r\n", "\n")
+    };
+    assert_eq!(run(&env.classes), expected);
+    assert_eq!(run(&regenerated), expected, "{text}");
+}
+
 fn check(text: &str, needles: &[&str]) {
     for n in needles {
         assert!(text.contains(n), "缺少 `{n}`:\n{text}");
@@ -1059,4 +1297,102 @@ fn nested_class_as_the_top_of_a_file_uses_its_declared_name() {
     // 别处的同名类写全名，不 import
     assert_eq!(names.class_name("q/Inner", &env), "q.Inner");
     assert_eq!(names.imports().count(), 0);
+}
+
+#[test]
+fn synchronized_literal_returns_roundtrip() {
+    let src = r#"
+public class SyncReturn {
+    static int branch(Object lock, boolean choice) {
+        synchronized (lock) {
+            if (choice) return 1;
+            return 2;
+        }
+    }
+    static long longBranch(Object lock, boolean choice) {
+        synchronized (lock) {
+            if (choice) return 1234567890123L;
+            return -2L;
+        }
+    }
+    static Object nullBranch(Object lock, boolean choice) {
+        synchronized (lock) {
+            if (choice) return null;
+            throw new IllegalArgumentException();
+        }
+    }
+    static boolean held(Object lock) {
+        synchronized (lock) {
+            return Thread.holdsLock(lock);
+        }
+    }
+}
+"#;
+    let driver = r#"
+class SyncReturnDriver {
+    public static void main(String[] args) {
+        Object lock = new Object();
+        System.out.println(SyncReturn.branch(lock, true));
+        System.out.println(SyncReturn.branch(lock, false));
+        System.out.println(SyncReturn.longBranch(lock, true));
+        System.out.println(SyncReturn.longBranch(lock, false));
+        System.out.println(SyncReturn.nullBranch(lock, true));
+        System.out.println(SyncReturn.held(lock));
+        try { SyncReturn.nullBranch(lock, false); }
+        catch (IllegalArgumentException e) { System.out.println("exception"); }
+        try { SyncReturn.branch(null, true); }
+        catch (NullPointerException e) { System.out.println("null lock"); }
+        System.out.println(Thread.holdsLock(lock));
+    }
+}
+"#;
+    let Some(javac) = javac() else {
+        return;
+    };
+    let java = javac.with_file_name(format!("java{}", std::env::consts::EXE_SUFFIX));
+    let run = |src: &str| {
+        let classes = compile("SyncReturn.java", &format!("{src}\n{driver}"), false).unwrap();
+        let dir = std::env::temp_dir().join(format!(
+            "ja-decompiler-run-{}-{}",
+            std::process::id(),
+            COUNTER.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        for (name, bytes) in classes {
+            std::fs::write(dir.join(format!("{name}.class")), bytes).unwrap();
+        }
+        let output = Command::new(&java)
+            .args(["-cp"])
+            .arg(&dir)
+            .arg("SyncReturnDriver")
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+        String::from_utf8(output.stdout).unwrap()
+    };
+    let expected = run(src);
+    assert_eq!(
+        expected.lines().collect::<Vec<_>>(),
+        [
+            "1",
+            "2",
+            "1234567890123",
+            "-2",
+            "null",
+            "true",
+            "exception",
+            "null lock",
+            "false",
+        ]
+    );
+    for debug in [true, false] {
+        let text = decompile(src, "SyncReturn", debug).unwrap();
+        assert_eq!(text.matches("synchronized (").count(), 4, "{text}");
+        assert_eq!(run(&text), expected);
+    }
 }
