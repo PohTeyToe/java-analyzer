@@ -6,11 +6,13 @@ reported. The gaps below are known and deliberate trade-offs or not yet implemen
 - **Type checking** is conservative, not a javac equivalent: mismatches are reported only when
   every type involved is known, never through raw types, `var`, implicitly typed lambda parameters
   without a target, members inherited through a raw supertype or unsolved inference variables.
-  `unchecked` warnings skip `var`, diamonds, inferred generic calls, lambda parameters, generic
+  `unchecked` warnings skip most `var` declarations (except ordinary locals with a reliable
+  explicitly typed construction or cast initializer), diamonds, inferred generic calls, lambda parameters, generic
   array creation and varargs declarations. Module visibility is checked for imports (including
-  `import module`) and type references in main sources of modules with a `module-info.java`, not
-  against automatic modules; a method reference's target interface is not checked, only a
-  lambda's. Blank `final`
+  `import module`) and type references (including resolved single-interface targets of lambdas
+  and method references) in main sources of modules with a `module-info.java`, not against
+  automatic modules.
+  Blank `final`
   fields read inside lambdas and local / anonymous classes are not checked. Supertype kinds in
   `extends` / `implements` are checked (a class in `implements`, a class in an interface's
   `extends`, an interface in a class's `extends`, extending an enum or a final class), but
@@ -26,8 +28,9 @@ reported. The gaps below are known and deliberate trade-offs or not yet implemen
   kind of source root (main vs test / generated) count as one javac invocation, and files outside
   any known source root count as one context together. Generated sources are leniently grouped
   with test roots, so a generated class that collides with a handwritten main-source class is not
-  reported. Top-level type declarations in compact source files are members of the implicit class
-  there and are not lowered, so their duplicates are not reported.
+  reported. Top-level type declarations in compact source files are checked for duplicate member
+  names within their implicit class, as are conflicts with explicit enclosing type declarations.
+  Conflicts with the implicit class's implementation-derived name are not checked.
 - **Explicit constructor invocations** outside a constructor body (in a method, initializer block
   or lambda, including nested classes) are reported, but a call nested inside a statement of a
   constructor body (`if (cond) this();`, a `switch` expression arm, a field initializer like
@@ -40,9 +43,10 @@ reported. The gaps below are known and deliberate trade-offs or not yet implemen
   fields and `@Nullable` calls use a heuristic. Scope defaults are not inherited by overrides,
   cover only parameters and return values. For library classes, the checker reads defaults from
   the class and its enclosing classes, plus `package-info.class` and `module-info.class` in the
-  same container. A try-with-resources resource is checked against `AutoCloseable` only when its
-  type is a fully resolved class; primitives, arrays, type variables and unresolved hierarchies
-  are not reported.
+  same container. A try-with-resources resource is checked against `AutoCloseable` when its
+  type is a primitive, a known array, a fully resolved class or an in-scope type variable with
+  completely resolved upper bounds. Unresolved hierarchies, out-of-scope inferred type variables
+  and uncertain or cyclic bounds are not reported.
 - **Lombok**: of `lombok.config` only the accessor, logger-name, `stopBubbling`,
   `lombok.builder.className`, `lombok.fieldNameConstants` naming and `lombok.fieldDefaults`
   keys are applied, the last ones only to classes with Lombok annotations;

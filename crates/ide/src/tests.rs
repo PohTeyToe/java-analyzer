@@ -3125,6 +3125,23 @@ fn assist_organize_imports() {
 }
 
 #[test]
+fn generate_delegates_qualifies_a_shadowed_field() {
+    let fx = fixture(
+        "interface Backend {\n    int load(String backend);\n    int read(Backend backend);\n    void save(String key);\n}\nclass Main {\n    Backend back$0end;\n}\n",
+    );
+    let text = assist(&fx, "generate_delegates").unwrap();
+    assert!(
+        text.contains("return this.backend.load(backend);"),
+        "{text}"
+    );
+    assert!(
+        text.contains("return this.backend.read(backend);"),
+        "{text}"
+    );
+    assert!(text.contains("backend.save(key);"), "{text}");
+}
+
+#[test]
 fn assist_generate_constructor_and_accessors() {
     let fx = fixture("class Point {\n    private final int x;\n    private int y;\n    $0\n}\n");
     let text = assist(&fx, "generate_constructor").unwrap();
@@ -4437,6 +4454,27 @@ fn assist_inline_variable_rejects_changed_state_and_shadowed_names() {
 }
 
 #[test]
+fn assist_inline_constant_rejects_known_nonconstant_fields() {
+    for source in [
+        "class Main {\n    static final Integer VA$0LUE = 1000;\n    boolean f() { Object a = VALUE; Object b = VALUE; return a == b; }\n}\n",
+        "class Main {\n    static final Object VA$0LUE = \"x\";\n    int f() { return pick(VALUE); }\n    int pick(Object x) { return 1; }\n    int pick(String x) { return 2; }\n}\n",
+        "class Main {\n    static class Holder {\n        static { System.out.print(\"init\"); }\n        static final String VA$0LUE = null;\n    }\n    String f() { return Holder.VALUE; }\n}\n",
+        "class Main {\n    static final int VA$0LUE = Main.LATER;\n    static final int LATER = init();\n    static int init() { return 7; }\n    int f() { return VALUE; }\n}\n",
+        "class Main {\n    static final Object KEY = \"x\";\n    static final String VA$0LUE = \"\" + KEY;\n    boolean f() { return VALUE == VALUE; }\n}\n",
+    ] {
+        let fx = fixture(source);
+        assert!(assist(&fx, "inline_constant").is_none(), "{source}");
+    }
+    for source in [
+        "class Main {\n    static final double VA$0LUE = 1.0;\n    static final double SECOND = VALUE;\n}\n",
+        "class Main {\n    static final String VA$0LUE = \"x\" + \"y\";\n    String f() { return VALUE; }\n}\n",
+        "class Main {\n    static final int BASE = 10;\n    static final int VA$0LUE = BASE * 2;\n    int f() { return VALUE; }\n}\n",
+    ] {
+        assert!(assist(&fixture(source), "inline_constant").is_some(), "{source}");
+    }
+}
+
+#[test]
 fn assist_inline_constant_requires_an_unchanging_initializer() {
     for source in [
         // 初值读的是可变的静态字段
@@ -4459,6 +4497,32 @@ fn assist_inline_constant_requires_an_unchanging_initializer() {
 }
 
 #[test]
+fn assist_inline_constant_preserves_qualifier_evaluation() {
+    for source in [
+        "class Main {\n    static final int LI$0MIT = 10;\n    static Main next() { return null; }\n    int f() { return next().LIMIT; }\n}\n",
+        "class Main {\n    static final int LI$0MIT = 10;\n    int f(Main[] values) { return values[0].LIMIT; }\n}\n",
+        "class Main {\n    static final int LI$0MIT = 10;\n    Main value;\n    int f(Main other) { return other.value.LIMIT; }\n}\n",
+        "class Main {\n    static final int LI$0MIT = 10;\n    int f(Object other) { return ((Main) other).LIMIT; }\n}\n",
+        "class Main {\n    static final int LI$0MIT = 10;\n    static class Holder { static Main value; }\n    int f() { return Holder.value.LIMIT; }\n}\n",
+    ] {
+        let fx = fixture(source);
+        assert!(assist(&fx, "inline_constant").is_none(), "{source}");
+    }
+
+    for source in [
+        "class Main {\n    static final int LI$0MIT = 10;\n    int f() { return Main.LIMIT; }\n}\n",
+        "class Main {\n    static final int LI$0MIT = 10;\n    int f() { return this.LIMIT; }\n}\n",
+        "class Main {\n    static final int LI$0MIT = 10;\n    int f(Main other) { return other.LIMIT; }\n}\n",
+        "class Main {\n    static final int LI$0MIT = 10;\n    int f(Main other) { return (other).LIMIT; }\n}\n",
+        "package p;\nclass Main {\n    static final int LI$0MIT = 10;\n    int f() { return p.Main.LIMIT; }\n}\n",
+    ] {
+        let fx = fixture(source);
+        let text = assist(&fx, "inline_constant").expect(source);
+        assert!(text.contains("return 10;"), "{text}");
+    }
+}
+
+#[test]
 fn assist_extract_method_from_statements() {
     let source = "class Main {\n    int f(int a, int b) {\n        int sum = a + b;\n        int twice = sum * 2;\n        return twice + a;\n    }\n}\n";
     let text = assist_on_selection(
@@ -4471,6 +4535,34 @@ fn assist_extract_method_from_statements() {
         text,
         "class Main {\n    int f(int a, int b) {\n        int twice = extracted(a, b);\n        return twice + a;\n    }\n\n    private int extracted(int a, int b) {\n        int sum = a + b;\n        int twice = sum * 2;\n        return twice;\n    }\n}\n"
     );
+}
+
+#[test]
+fn assist_inline_constant_preserves_primitive_assignment_type() {
+    for (ty, value, expected) in [
+        ("long", "1", "(long) 1"),
+        ("byte", "1", "(byte) 1"),
+        ("short", "2", "(short) 2"),
+        ("char", "65", "(char) 65"),
+        ("float", "16777217", "(float) 16777217"),
+        ("double", "1f", "(double) 1f"),
+        ("long", "1 + 2", "(long) (1 + 2)"),
+        ("long", "1L", "1L"),
+        ("int", "1", "1"),
+        ("char", "'A'", "'A'"),
+    ] {
+        let source = format!(
+            "class Main {{\n    static final {ty} VA$0LUE = {value};\n    void f() {{ pick(VALUE); }}\n    void pick(long n) {{}}\n    void pick(int n) {{}}\n    void pick(float n) {{}}\n    void pick(double n) {{}}\n    void pick(char n) {{}}\n    void pick(byte n) {{}}\n    void pick(short n) {{}}\n}}\n"
+        );
+        let text = assist(&fixture(&source), "inline_constant").expect(&source);
+        assert!(text.contains(&format!("pick({expected});")), "{text}");
+    }
+
+    let fx = fixture(
+        "class Main {\n    static final long VA$0LUE = 1 + 2;\n    long f() { return VALUE * 4; }\n}\n",
+    );
+    let text = assist(&fx, "inline_constant").unwrap();
+    assert!(text.contains("return ((long) (1 + 2)) * 4;"), "{text}");
 }
 
 #[test]
