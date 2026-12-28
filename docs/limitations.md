@@ -74,15 +74,19 @@ reported. The gaps below are known and deliberate trade-offs or not yet implemen
   keep its own file name. The dialog reports uses it cannot rewrite as warnings.
   - Moving a type into another class writes its references fully qualified, leaves an unused
     import and the emptied source file (no `DeleteFile`).
-  - Moving a file to another package does not check its own uses of package-private members or
-    types of the old package.
-  - A file that only uses a static import gets an unused import after a move.
-  - `Builder::finish` drops overlapping edits silently.
+  - Checked package moves refuse resolved old-package accesses that would lose package-private
+    or protected access, including incoming references. Protected members remain usable through
+    valid subclass receivers, static access and permitted superclass/anonymous construction;
+    unresolved references are not a proof that every remaining access is safe.
+  - Static-member moves add ordinary imports only for rewritten class-qualified references;
+    existing imports that become unused are not automatically cleaned up.
+  - Compatible nested type-reference and boundary insertion edits are preserved. A checked Move
+    refuses genuine conflicting text edits atomically instead of returning a partial move.
   - An instance-method move leaves call sites it cannot rewrite (a receiver with side effects, a
     method reference, an instance that cannot be named) as warnings for a manual update instead
     of applying a wrong edit.
-  - Moving a type into a class of the default package imports the enclosing type, which Java does
-    not allow; the import then has to be removed by hand.
+  - Moving a type into a class of the default package refuses references from named packages
+    or imports of its members or wildcards, which cannot be updated to legal imports.
   Extract interface only creates the new interface in the class's own package. Change signature
   refuses method references that no longer fit and explicit type arguments when the method stays
   generic but its type parameter count changes; adding a checked exception updates the
@@ -129,8 +133,12 @@ reported. The gaps below are known and deliberate trade-offs or not yet implemen
   the protobuf plugin 0.8 does) are imported for the `main` and `test` source sets when they are
   plain paths, or a `SourceDirectorySet` of plain paths, the task compiles every Java file in them
   and in the source set's own directories, and no source set has, contains or lies inside them. They
-  must exist during the import: import again after the first build generates them. The output of a
-  task (`source generateTask`) and lazy paths are not imported. Nothing extra is imported when the
+  must exist during the import: import again after the first build generates them. A realized,
+  ordinary Gradle task in the same project (`compileJava { source generateTask }`) is also supported when all of
+  its explicitly registered outputs are literal directories (`outputs.dir(path)`). Task providers,
+  custom task types, test-task outputs, mixed file outputs, lazy paths and unknown Gradle internals
+  remain unsupported;
+  importing never runs the generator or evaluates its output providers. Nothing extra is imported when the
   source set also has a lazy or a Groovy directory, or before Gradle 6.3. A directory that two
   modules compile this way belongs to one of them and is resolved with that module's libraries.
 - **Directories compiled by several modules**: a Gradle module can compile source directories that
@@ -158,7 +166,9 @@ reported. The gaps below are known and deliberate trade-offs or not yet implemen
   still reported as unresolved unless the POMs clearly add the directory before the compilation: for
   example not when an execution of `build-helper-maven-plugin` is only managed, has
   `<inherited>false`, is declared in several POMs, configures more than `<sources>` or runs in a
-  late phase, or when the plugin itself has a `<configuration>`. They are also reported when
+  late phase, or when plugin-level configuration is not a plain `<sources>` list on a single
+  `org.codehaus.mojo:build-helper-maven-plugin` declaration with only source-adding goals and
+  no execution-level configuration, custom plugin dependencies or extensions. They are also reported when
   `maven-compiler-plugin` excludes them, although `javac` can still find an excluded class through
   its source path, when its `<includes>` and `<excludes>` belong to one execution or differ between
   POMs, and for packagings other than `jar`, `war`, `ejb`, `maven-plugin` and `bundle`.
@@ -181,7 +191,8 @@ reported. The gaps below are known and deliberate trade-offs or not yet implemen
   for jars in a Maven repository or the Gradle cache — parameters show as `arg0`, `arg1`, … and the
   class opens as a decompiled stub; about 0.4% of JDK method bodies cannot be decompiled.
 - **Debugger**: does not build the project; evaluation does not support lambdas or anonymous classes,
-  assigns only to variables declared in the same code fragment, invokes methods only on threads
+  code fragments support partially sized arrays but assign only to their own declared variables
+  (not array elements or fields). Evaluation invokes methods only on threads
   stopped by a breakpoint, step or exception, and aborts calls and code fragments after 5 seconds
   (a call stuck in native code or in an empty loop may not be abortable). Hot swap is triggered manually and, as in the JVM, cannot add or
   remove methods and fields. Collections show their fields rather than a logical view; function

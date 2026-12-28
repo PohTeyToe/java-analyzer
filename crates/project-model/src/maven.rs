@@ -228,13 +228,21 @@ struct RawRelocation {
     version: Option<String>,
 }
 
-/// build-helper-maven-plugin 的一个 execution，或者插件级的配置（`id` 为 `None`，对全部 execution
-/// 生效）。
+/// build-helper-maven-plugin 的一个 execution。
 #[derive(Clone, Debug)]
 struct AddedSources {
-    id: Option<String>,
+    id: String,
     /// 编译 main、test 之前一定会加进去的目录（未插值）；写法不能确定时为 `None`
     dirs: Option<[Vec<String>; 2]>,
+}
+
+/// A plugin declaration, kept separate from its executions so that a
+/// plugin-level configuration cannot accidentally be applied across POMs.
+#[derive(Clone, Debug)]
+struct AddedSourcePlugin {
+    has_config: bool,
+    simple_config: bool,
+    executions: Vec<AddedSources>,
 }
 
 /// maven-compiler-plugin 编译源码目录里的哪些文件。
@@ -280,7 +288,7 @@ struct RawPom {
     extra_sources: Vec<String>,
     extra_test_sources: Vec<String>,
     /// 上面两项里能确定生效的，见 [`added_sources`]
-    added_sources: Vec<AddedSources>,
+    added_sources: Vec<AddedSourcePlugin>,
     /// main 和 test 各编译哪些文件
     compile_filters: [CompileFilter; 2],
     /// `<build>` 里的 `directory`、`outputDirectory`、`testOutputDirectory`
@@ -438,7 +446,7 @@ fn read_common(node: &XmlNode, pom: &mut RawPom) {
                         let (extra, extra_test) = build_helper_sources(plugin);
                         pom.extra_sources.extend(extra);
                         pom.extra_test_sources.extend(extra_test);
-                        pom.added_sources.extend(added_sources(plugin, managed));
+                        pom.added_sources.push(added_sources(plugin, managed));
                         continue;
                     }
                     _ => continue,
@@ -525,7 +533,7 @@ fn build_helper_sources(plugin: &XmlNode) -> (Vec<String>, Vec<String>) {
 
 /// 和 [`build_helper_sources`] 读的是同一个插件，但只认一定在编译之前生效的写法；`managed`：写在
 /// `<pluginManagement>` 里，不一定运行。
-fn added_sources(plugin: &XmlNode, managed: bool) -> Vec<AddedSources> {
+fn added_sources(plugin: &XmlNode, managed: bool) -> AddedSourcePlugin {
     const BEFORE_COMPILE: &[&str] = &[
         "validate",
         "initialize",
@@ -543,8 +551,37 @@ fn added_sources(plugin: &XmlNode, managed: bool) -> Vec<AddedSources> {
         "process-test-resources",
     ];
     let inherited = |node: &XmlNode| !node.child("inherited").is_some_and(|n| n.text != "true");
+    let plugin_config = plugin.child("configuration");
+    let executions = || {
+        plugin
+            .child("executions")
+            .into_iter()
+            .flat_map(|e| e.children_named("execution"))
+    };
+    // Only the real plugin's sources-only configuration, applied as-is to
+    // each execution. Leave configuration merging and custom plugin behavior
+    // to Maven; in particular do not combine plugin and execution configs.
+    let simple_config = plugin.child_text("groupId") == Some("org.codehaus.mojo")
+        && plugin.child("dependencies").is_none()
+        && plugin.child("extensions").is_none()
+        && plugin_config.is_some_and(simple_plugin_sources)
+        && executions().all(|e| {
+            e.child("configuration").is_none()
+                && e.child("goals").is_some_and(|goals| {
+                    goals
+                        .children_named("goal")
+                        .all(|goal| matches!(goal.text.as_str(), "add-source" | "add-test-source"))
+                })
+        });
     let read = |execution: &XmlNode| {
-        let config = execution.child("configuration")?;
+        let config = if plugin_config.is_some() {
+            if !simple_config {
+                return None;
+            }
+            plugin_config?
+        } else {
+            execution.child("configuration")?
+        };
         let only_sources = config.children.iter().all(|c| c.name == "sources");
         if managed || !inherited(plugin) || !inherited(execution) || !only_sources {
             return None;
@@ -569,19 +606,42 @@ fn added_sources(plugin: &XmlNode, managed: bool) -> Vec<AddedSources> {
             dirs("add-test-source", &[BEFORE_COMPILE, BEFORE_TEST_COMPILE])?,
         ])
     };
-    let config = plugin.child("configuration").map(|_| AddedSources {
-        id: None,
-        dirs: None,
-    });
-    let executions = plugin.child("executions").into_iter();
-    let executions = executions.flat_map(|e| e.children_named("execution"));
-    config
-        .into_iter()
-        .chain(executions.map(|execution| AddedSources {
-            id: Some(text(execution, "id").unwrap_or_else(|| "default".to_owned())),
-            dirs: read(execution),
-        }))
-        .collect()
+    AddedSourcePlugin {
+        has_config: plugin_config.is_some(),
+        simple_config,
+        executions: executions()
+            .map(|execution| AddedSources {
+                id: text(execution, "id").unwrap_or_else(|| "default".to_owned()),
+                dirs: read(execution),
+            })
+            .collect(),
+    }
+}
+
+/// A plugin-level configuration can be treated as an execution configuration
+/// only when it is exactly a sources list, without merge attributes, other
+/// parameters or nested expressions that need a Maven model builder.
+fn simple_plugin_sources(config: &XmlNode) -> bool {
+    if !config.attrs.is_empty()
+        || !config.text.is_empty()
+        || config.odd_space
+        || config.children.len() != 1
+    {
+        return false;
+    }
+    let Some(sources) = config.child("sources") else {
+        return false;
+    };
+    sources.attrs.is_empty()
+        && sources.text.is_empty()
+        && !sources.odd_space
+        && sources.children.iter().all(|source| {
+            source.name == "source"
+                && source.attrs.is_empty()
+                && source.children.is_empty()
+                && !source.odd_space
+                && !source.text.is_empty()
+        })
 }
 
 /// maven-compiler-plugin 插件级的和 `default-compile` 的 `<compilerArgs>`、`<compilerArgument>`。
@@ -1742,7 +1802,7 @@ struct Effective {
     /// build-helper-maven-plugin 额外加的源码目录（未插值，和 build 目录一样先继承再按模块插值）
     extra_sources: Vec<String>,
     extra_test_sources: Vec<String>,
-    added_sources: Vec<AddedSources>,
+    added_sources: Vec<AddedSourcePlugin>,
     compile_filters: [CompileFilter; 2],
     /// 继承链上各处写的都算，和 `preview` 一样；子模块整份换掉父 POM 的参数时会多算
     main_compiler_args: Vec<String>,
@@ -3658,7 +3718,7 @@ fn maven_scope_rank(scope: Scope) -> u8 {
 
 /// 根 POM 的 reactor 里（含嵌套模块）各个模块的目录。
 ///
-/// 工作区根目录自己是个 Maven 聚合器时，只有这里列出来的目录会跟着根工程一起导入；
+/// 一个工程的根是 Maven 聚合器时，只有这里列出来的目录会跟着根工程一起导入；
 /// 没列进来的子目录要当成独立的工程去导入（见 `discover_build_roots`）。
 pub(crate) fn reactor_module_dirs(root: &Path) -> Vec<PathBuf> {
     let mut dirs: Vec<PathBuf> = reactor_modules(root)
@@ -3784,19 +3844,25 @@ fn compilations(eff: &Effective) -> [Compilation; 2] {
     }
     // `skipAddSource` / `skipAddTestSource` 也可以用属性设置
     let mut properties = eff.properties.keys();
-    let added_unclear = eff.added_sources.iter().any(|added| added.id.is_none())
+    let has_plugin_config = eff.added_sources.iter().any(|plugin| plugin.has_config);
+    // A sources-only plugin configuration is understood only when exactly one
+    // declaration is inherited from the active POM model. Another declaration
+    // (even without its own execution) can change the effective configuration.
+    let simple_plugin_config =
+        matches!(eff.added_sources.as_slice(), [plugin] if plugin.simple_config);
+    let added_unclear = (has_plugin_config && !simple_plugin_config)
         || properties.any(|name| name.starts_with("buildhelper."));
+    let executions = || {
+        eff.added_sources
+            .iter()
+            .flat_map(|plugin| &plugin.executions)
+    };
     // 同一个 id 的 execution 写了几处时 Maven 会合并
     let written_once = |added: &&AddedSources| {
-        let mut others = eff
-            .added_sources
-            .iter()
-            .filter(|other| other.id == added.id);
+        let mut others = executions().filter(|other| other.id == added.id);
         others.nth(1).is_none()
     };
-    let added: Vec<&[Vec<String>; 2]> = eff
-        .added_sources
-        .iter()
+    let added: Vec<&[Vec<String>; 2]> = executions()
         .filter(|_| !added_unclear)
         .filter(written_once)
         .filter_map(|added| added.dirs.as_ref())
@@ -8064,6 +8130,59 @@ mod tests {
         let skip = "<properties><buildhelper.addsource.skip>true</buildhelper.addsource.skip></properties>";
         assert_eq!(import("", "", skip, &borrow_main), [main, test]);
         assert_eq!(import("", "", "<packaging>pom</packaging>", ""), ["", ""]);
+
+        // A plugin-level sources-only configuration is shared by executions
+        // which have no configuration of their own. Maven applies it in the
+        // declaring module and in an inheriting module, before the appropriate
+        // compilation phase.
+        let plugin_config = |config: &str, executions: &str| {
+            format!("<plugin><groupId>org.codehaus.mojo</groupId><artifactId>build-helper-maven-plugin</artifactId>\
+                     {config}<executions>{executions}</executions></plugin>")
+        };
+        let sources = "<configuration><sources><source>${project.basedir}/../shared/java</source></sources></configuration>";
+        let goal = |name: &str, head: &str| {
+            format!(
+                "<execution><id>{name}</id>{head}<goals><goal>{name}</goal></goals></execution>"
+            )
+        };
+        let plugin_main = plugin_config(sources, &goal("add-source", ""));
+        let plugin_test = plugin_config(sources, &goal("add-test-source", ""));
+        assert_eq!(import("", "", "", &plugin_main), [&*borrowed, test]);
+        assert_eq!(import(&plugin_main, "", "", ""), [&*borrowed, test]);
+        assert_eq!(import("", "", "", &plugin_test), [main, &*test_borrowed]);
+        assert_eq!(import(&plugin_test, "", "", ""), [main, &*test_borrowed]);
+        let both = plugin_config(
+            sources,
+            &(goal("add-source", "") + &goal("add-test-source", "")),
+        );
+        assert_eq!(import("", "", "", &both), [&*borrowed, &*test_borrowed]);
+
+        // Do not guess configuration merging, skip properties, late lifecycle
+        // phases or the activation of a managed-only plugin.
+        for plugins in [
+            plugin_config(
+                &sources.replace(
+                    "</configuration>",
+                    "<skipAddSource>true</skipAddSource></configuration>",
+                ),
+                &goal("add-source", ""),
+            ),
+            plugin_config(
+                &sources.replace("<sources>", "<sources combine.children=\"append\">"),
+                &goal("add-source", ""),
+            ),
+            plugin_config(sources, &execution("add-source", "", "add-source", "")),
+            plugin_config(sources, &goal("add-source", &phase("process-classes"))),
+            plugin_config(sources, &goal("add-source", &phase("none"))),
+            plugin_config(sources, &goal("add-source", "<inherited>false</inherited>")),
+            plugin_main.replace("org.codehaus.mojo", "other.group"),
+        ] {
+            assert_eq!(import("", "", "", &plugins), [main, test], "{plugins}");
+        }
+        assert_eq!(import("", &plugin_main, "", ""), [main, test]);
+        assert_eq!(import(&plugin_main, "", "", &helper("")), [main, test]);
+        assert_eq!(import(&plugin_main, "", "", &borrow_main), [main, test]);
+        assert_eq!(import("", "", skip, &plugin_main), [main, test]);
 
         // 编译其中的哪些文件
         let head = "<properties><skipped>demo/skip/**</skipped></properties>";
