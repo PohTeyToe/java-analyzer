@@ -27,7 +27,8 @@ use serde::Deserialize;
 pub use crate::{
     gradle::cache_file as gradle_cache_file,
     jdk::{discover_jdk, jdk_containers, parse_feature_version, select_jdk},
-    maven_settings::{set_client_setup as set_maven_setup, MavenSetup},
+    maven::{DeferredMaven, MavenOutcome},
+    maven_settings::{set_client_setup as set_maven_setup, MavenCancel, MavenSetup},
     runtime::{runtime_class_path, RuntimeClassPath},
     sources::{
         coordinates_of, download_sources, local_sources, maven_repository, sources_path,
@@ -115,6 +116,8 @@ pub struct LoadOptions {
     pub jdk_home: Option<PathBuf>,
     /// 本地仓库缺件时是否调用 `mvn` 兜底
     pub maven_use_cli: bool,
+    /// 不等 `mvn`：先用静态解析的结果，要运行的留在 [`LoadedProject::deferred_maven`]
+    pub maven_in_background: bool,
     /// 是否允许调用 Gradle（关闭后只使用缓存的导入结果）
     pub gradle_allow_run: bool,
     /// 查找工程时跳过的目录（连同下面的一切），相对路径相对于各个工作区根。
@@ -127,6 +130,7 @@ impl Default for LoadOptions {
         LoadOptions {
             jdk_home: None,
             maven_use_cli: true,
+            maven_in_background: false,
             gradle_allow_run: true,
             excluded_folders: Vec::new(),
         }
@@ -150,6 +154,11 @@ pub struct LoadedProject {
     pub messages: Vec<String>,
     /// 合并完所有的根之后才写进 `messages`
     maven_notes: maven::MavenNotes,
+    /// `LoadOptions::maven_in_background` 时缺的依赖和失败的运行不在 `messages` 里：为了用上后台
+    /// 运行的结果重新导入时，[`MavenOutcome::messages`] 已经提示过
+    pub maven_messages: Vec<String>,
+    /// `LoadOptions::maven_in_background` 时要在后台运行的 Maven
+    pub deferred_maven: Option<DeferredMaven>,
     /// 这些文件变化后需要重新导入
     pub build_files: Vec<PathBuf>,
     /// 解析不到的依赖构件，合并多个工作区根时用来链接另一个根里的模块
@@ -847,6 +856,8 @@ fn load_root(
         graph,
         messages,
         maven_notes,
+        maven_messages: Vec::new(),
+        deferred_maven: None,
         build_files,
         unresolved,
         coordinates,
@@ -1159,7 +1170,11 @@ pub fn load_window_projects(windows: &[Vec<PathBuf>], options: &LoadOptions) -> 
     }
     warn_if_jdk_too_old(&merged.graph, &merged.platforms);
     let notes = std::mem::take(&mut merged.maven_notes);
-    merged.messages.extend(notes.into_messages());
+    if options.maven_in_background {
+        merged.maven_messages = notes.into_messages();
+    } else {
+        merged.messages.extend(notes.into_messages());
+    }
     merged.messages = maven::distinct(merged.messages);
     merged.root_modules = root_modules;
     merged
@@ -1566,7 +1581,12 @@ fn load_and_merge(
         setups.push((root, setup, maven_root.is_some()));
         maven_roots.extend(maven_root);
     }
-    let mut imports = maven::import(&maven_roots).into_iter();
+    let (imports, deferred_maven) = if options.maven_in_background {
+        maven::import_deferring(maven_roots)
+    } else {
+        (maven::import(&maven_roots), None)
+    };
+    let mut imports = imports.into_iter();
     let mut loaded = setups.into_iter().map(|(root, setup, is_maven)| {
         let maven = is_maven.then(|| imports.next().flatten()).flatten();
         load_root(root, options, setup, maven)
@@ -1577,6 +1597,8 @@ fn load_and_merge(
             graph: ProjectGraph::default(),
             messages: Vec::new(),
             maven_notes: maven::MavenNotes::default(),
+            maven_messages: Vec::new(),
+            deferred_maven: None,
             build_files: Vec::new(),
             unresolved: Vec::new(),
             coordinates: Vec::new(),
@@ -1588,6 +1610,7 @@ fn load_and_merge(
         };
         return (empty, Vec::new());
     };
+    merged.deferred_maven = deferred_maven;
     let mut imports = vec![RootImport::new(&roots[0], &merged)];
     // 只有一个根时不用建
     let mut paths = None;
@@ -3126,7 +3149,7 @@ mod tests {
             jdk_home: None,
             maven_use_cli: false,
             gradle_allow_run: false,
-            excluded_folders: Vec::new(),
+            ..LoadOptions::default()
         };
         let loaded = load_projects(std::slice::from_ref(&dir), &options);
         assert!(loaded.messages.is_empty(), "{:?}", loaded.messages);
@@ -3243,7 +3266,7 @@ mod tests {
             jdk_home: None,
             maven_use_cli: false,
             gradle_allow_run: false,
-            excluded_folders: Vec::new(),
+            ..LoadOptions::default()
         };
         type Case<'a> = (&'a [&'a [&'a str]], &'a [(&'a str, Option<u32>)]);
         let cases: &[Case] = &[

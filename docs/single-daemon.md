@@ -163,7 +163,7 @@ Without `--shared` a process serves one window and nothing is filtered.
   started the next window only after the previous one was idle, while `single_all` passed
   all eight roots in one `initialize`. Each project opened the five largest `.java` files
   under `src/main/java` (40 total) and requested diagnostics with `textDocument/diagnostic`
-  one by one. Idle means `java-analyzer/load` and `java-analyzer/index` both finished and
+  one by one. Idle means `java-analyzer/load`, `java-analyzer/maven` and `java-analyzer/index` all finished and
   no messages arrived for 2 seconds; available means `workspace/symbol` first returned a
   symbol under that root. Each mode sums all java-analyzer processes it started (the stock
   analyzer bundled with OpenIDEA ran throughout the test but belonged to no test mode and

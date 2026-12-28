@@ -30,8 +30,9 @@ use crate::{
     jdk::parse_feature_version,
     maven_output::reported_error,
     maven_settings::{
-        maven_command, maven_wrapper, resolved_setup, run_maven, run_maven_for_output,
-        run_maven_for_reason, settings_profiles, ResolvedSetup, SettingsProfiles,
+        maven_cancelled, maven_command, maven_wrapper, resolved_setup, run_maven,
+        run_maven_for_output, run_maven_for_reason, settings_profiles, MavenCancel, ResolvedSetup,
+        SettingsProfiles,
     },
     xml::{self, XmlNode},
 };
@@ -4099,7 +4100,113 @@ pub fn import(roots: &[MavenRoot]) -> Vec<Option<MavenImport>> {
     import_with(roots, &resolved_setup())
 }
 
+/// 和 [`import`] 一样，但是不运行 Maven：要运行它才能确定的工程先用静态解析的结果，由返回的
+/// [`DeferredMaven`] 在后台运行。它的结果留在本进程的缓存里，下次导入直接用。
+pub(crate) fn import_deferring(
+    roots: Vec<MavenRoot>,
+) -> (Vec<Option<MavenImport>>, Option<DeferredMaven>) {
+    import_deferring_with(roots, resolved_setup())
+}
+
+fn import_deferring_with(
+    roots: Vec<MavenRoot>,
+    setup: ResolvedSetup,
+) -> (Vec<Option<MavenImport>>, Option<DeferredMaven>) {
+    let (mut imports, module_dirs) = import_in(&roots, &setup, true);
+    if module_dirs.is_empty() {
+        return (imports, None);
+    }
+    let before = imports.iter().map(|i| i.as_ref().map(Resolution::of));
+    let before = before.collect();
+    for import in imports.iter_mut().flatten() {
+        // Maven 可能会补上它们：运行完再提示
+        import.messages.clear();
+        import.notes = MavenNotes::default();
+    }
+    let deferred = DeferredMaven {
+        roots,
+        setup,
+        before,
+        module_dirs,
+    };
+    (imports, Some(deferred))
+}
+
+/// 导入先用了静态解析的结果，还没有运行的 Maven。
+#[derive(Debug)]
+pub struct DeferredMaven {
+    roots: Vec<MavenRoot>,
+    setup: ResolvedSetup,
+    before: Vec<Option<Resolution>>,
+    module_dirs: Vec<PathBuf>,
+}
+
+/// [`DeferredMaven::run`] 的结果。
+#[derive(Debug)]
+pub struct MavenOutcome {
+    /// 和静态解析的结果不同，要重新导入
+    pub changed: bool,
+    /// 要告诉用户的问题：仍然缺的依赖、失败的运行
+    pub messages: Vec<String>,
+}
+
+/// 后台运行一次只有一个：被取代的那个可能还在收尾，两个会写同一个输出文件。
+static BACKGROUND_RUN: Mutex<()> = Mutex::new(());
+
+impl DeferredMaven {
+    /// 等 Maven 结果的那些工程的模块目录。
+    pub fn module_dirs(&self) -> &[PathBuf] {
+        &self.module_dirs
+    }
+
+    /// 运行 Maven，直到结束或者 `cancel` 取消；取消了时返回 `None`，不留下任何结果。
+    pub fn run(self, cancel: &MavenCancel) -> Option<MavenOutcome> {
+        let _one = BACKGROUND_RUN.lock().unwrap_or_else(|e| e.into_inner());
+        let _scope = cancel.enter();
+        let (imports, _) = import_in(&self.roots, &self.setup, false);
+        if cancel.is_cancelled() {
+            return None;
+        }
+        let after = imports.iter().map(|i| i.as_ref().map(Resolution::of));
+        let changed = !after.eq(self.before);
+        let mut messages = Vec::new();
+        let mut notes = MavenNotes::default();
+        for import in imports.into_iter().flatten() {
+            messages.extend(import.messages);
+            notes.merge(import.notes);
+        }
+        messages.extend(notes.into_messages());
+        Some(MavenOutcome {
+            changed,
+            messages: distinct(messages),
+        })
+    }
+}
+
+/// 导入结果里影响工程模型的部分。
+#[derive(Debug, PartialEq)]
+struct Resolution {
+    modules: Vec<ModuleData>,
+    libraries: Vec<LibraryData>,
+    unresolved: Vec<crate::UnresolvedDep>,
+    toolchain_jdk: Option<u32>,
+    versions: FxHashMap<PathBuf, String>,
+}
+
+impl Resolution {
+    fn of(import: &MavenImport) -> Resolution {
+        Resolution {
+            modules: import.modules.clone(),
+            libraries: import.libraries.clone(),
+            unresolved: import.unresolved.clone(),
+            toolchain_jdk: import.toolchain_jdk,
+            versions: import.versions.clone(),
+        }
+    }
+}
+
 /// 要导入的一个 Maven 工程。
+#[derive(Debug)]
 pub struct MavenRoot {
     pub pom: PathBuf,
     pub jdk_version: Option<String>,
@@ -4242,6 +4349,15 @@ fn other_parent(
 }
 
 fn import_with(roots: &[MavenRoot], setup: &ResolvedSetup) -> Vec<Option<MavenImport>> {
+    import_in(roots, setup, false).0
+}
+
+/// `defer` 时不运行 Maven，还返回要运行它才能确定的工程的模块目录。
+fn import_in(
+    roots: &[MavenRoot],
+    setup: &ResolvedSetup,
+    defer: bool,
+) -> (Vec<Option<MavenImport>>, Vec<PathBuf>) {
     let mut parents = ParentPoms::default();
     let mut coordinates: Vec<ModuleNames> = Vec::new();
     let mut reactors = Vec::new();
@@ -4254,10 +4370,19 @@ fn import_with(roots: &[MavenRoot], setup: &ResolvedSetup) -> Vec<Option<MavenIm
     let find_for = |index| move |key: &(Coord, String)| other_parent(index, roots, parents, key);
     let mut imports: Vec<Option<MavenImport>> = Vec::new();
     let mut waiting: Vec<(usize, ResolvedRoot)> = Vec::new();
+    let mut deferred = Vec::new();
     for ((i, root), (settings, poms)) in roots.iter().enumerate().zip(reactors) {
         let find_parent = find_for(i);
-        let resolved = resolve_root(root, settings, poms, setup, &find_parent);
+        let resolved = resolve_root(root, settings, poms, setup, &find_parent, defer);
         imports.push(match resolved {
+            Some(resolved) if defer => {
+                let dirs = module_dirs(&resolved.poms);
+                let (import, complete) = resolved.finish_static(setup, &find_parent);
+                if !complete {
+                    deferred.extend(dirs);
+                }
+                Some(import)
+            }
             Some(resolved)
                 if roots.len() > 1 && can_share_run(i, &resolved, setup, &coordinates) =>
             {
@@ -4273,7 +4398,7 @@ fn import_with(roots: &[MavenRoot], setup: &ResolvedSetup) -> Vec<Option<MavenIm
     for (i, resolved) in waiting {
         imports[i] = Some(resolved.finish(setup, &find_for(i)));
     }
-    imports
+    (imports, deferred)
 }
 
 /// 静态解析、下载过缺件的工程。
@@ -4285,6 +4410,8 @@ struct ResolvedRoot<'a> {
     elapsed: Duration,
     /// 还缺构件，要用 Maven 解析出的依赖
     listing: Option<Listing>,
+    /// 有还没让 Maven 下载过的缺件，留到后台
+    fetch_deferred: bool,
 }
 
 struct Listing {
@@ -4307,6 +4434,10 @@ fn covers(confirmed: &[PathBuf], import: &MavenImport) -> bool {
 
 impl Listing {
     fn set(&mut self, lists: DependencyLists, confirmed: Vec<PathBuf>) {
+        // 中途取消的运行没有列完
+        if maven_cancelled() {
+            return;
+        }
         if let Ok(mut cache) = DEPENDENCY_LIST_CACHE.lock() {
             let entry = (self.snapshot.clone(), lists.clone(), confirmed.clone());
             cache.insert(self.cache_key.clone(), entry);
@@ -4317,6 +4448,37 @@ impl Listing {
 }
 
 impl ResolvedRoot<'_> {
+    fn import_listed(
+        &self,
+        lists: &DependencyLists,
+        setup: &ResolvedSetup,
+        other_parent: &OtherParent,
+    ) -> MavenImport {
+        self.settings.apply();
+        let _memo = LocalParentsMemo::start();
+        import_once(&self.poms, &setup.repo, Some(lists), Some(other_parent)).0
+    }
+
+    /// 不运行 Maven 能得到的结果，和它是不是已经完整（不缺构件，或者上次运行的结果还能用）。
+    fn finish_static(
+        self,
+        setup: &ResolvedSetup,
+        other_parent: &OtherParent,
+    ) -> (MavenImport, bool) {
+        if self.fetch_deferred {
+            return (self.import, false);
+        }
+        let Some(listing) = &self.listing else {
+            return (self.import, true);
+        };
+        let Some(lists) = &listing.lists else {
+            return (self.import, false);
+        };
+        let import = self.import_listed(lists, setup, other_parent);
+        let complete = covers(&listing.confirmed, &import);
+        (import, complete)
+    }
+
     /// 没有 Maven 的结果时在这个工程上运行一次，再用它重新解析。
     fn finish(mut self, setup: &ResolvedSetup, other_parent: &OtherParent) -> MavenImport {
         let start = Instant::now();
@@ -4360,13 +4522,14 @@ fn module_dirs(poms: &[PathBuf]) -> Vec<PathBuf> {
     poms.iter().map(dir).collect()
 }
 
-/// 静态解析 `root`，本地仓库里缺的构件让 Maven 下载。
+/// 静态解析 `root`，本地仓库里缺的构件让 Maven 下载；`defer` 时只记下要下载。
 fn resolve_root<'a>(
     root: &'a MavenRoot,
     settings: PomSettings,
     poms: Vec<PathBuf>,
     setup: &ResolvedSetup,
     other_parent: &OtherParent,
+    defer: bool,
 ) -> Option<ResolvedRoot<'a>> {
     let root_pom = root.pom.as_path();
     let start = Instant::now();
@@ -4385,7 +4548,7 @@ fn resolve_root<'a>(
         start.elapsed().as_millis(),
         missing.len()
     );
-    let done = |poms, import, listing| {
+    let done = |poms, import, listing, fetch_deferred| {
         Some(ResolvedRoot {
             root,
             settings,
@@ -4393,14 +4556,15 @@ fn resolve_root<'a>(
             import,
             elapsed: start.elapsed(),
             listing,
+            fetch_deferred,
         })
     };
     if missing.is_empty() {
-        return done(poms, import, None);
+        return done(poms, import, None, false);
     }
     if !root.use_cli {
         tracing::info!("maven.useCli 已关闭，不运行 Maven 下载缺件");
-        return done(poms, import, None);
+        return done(poms, import, None, false);
     }
     // 不能直接在模块目录里让 Maven 解析依赖：兄弟模块没有 install 到本地仓库时整个解析都会失败。
     // 这里的解析结果已经是 Maven 会选的那些版本，把缺的构件逐个交给 Maven 下载就行
@@ -4425,6 +4589,13 @@ fn resolve_root<'a>(
         if batch.is_empty() {
             break;
         }
+        if defer {
+            tracing::info!(
+                "先用静态解析的结果，{} 个缺件在后台让 Maven 下载",
+                batch.len()
+            );
+            return done(poms, import, None, true);
+        }
         batch.sort_by(|a, b| {
             (&a.group, &a.artifact, &a.version).cmp(&(&b.group, &b.artifact, &b.version))
         });
@@ -4436,11 +4607,15 @@ fn resolve_root<'a>(
             batch[0].version
         );
         fetch_artifacts(root_pom, &batch, &repositories, setup);
+        if maven_cancelled() {
+            // 没有下载完，不能记成下载不到
+            return done(poms, import, None, false);
+        }
         fetched_any = true;
         requested.extend(batch);
         (import, missing) = import_once(&poms, repo, None, Some(other_parent));
         if missing.is_empty() {
-            return done(poms, import, None);
+            return done(poms, import, None, false);
         }
     }
     if let Ok(mut set) = FAILED_FETCHES.lock() {
@@ -4497,7 +4672,7 @@ fn resolve_root<'a>(
         confirmed: confirmed.unwrap_or_default(),
         failure: None,
     };
-    done(poms, import, Some(listing))
+    done(poms, import, Some(listing), false)
 }
 
 /// 一个工程各模块的 (groupId, artifactId)。
@@ -10398,6 +10573,93 @@ mod tests {
         };
         import_with(&root, true, None, &other).unwrap();
         assert_eq!(maven_runs(), before + 2);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn import_deferring(
+        root_pom: &Path,
+        setup: &ResolvedSetup,
+    ) -> (MavenImport, Option<DeferredMaven>) {
+        let root = MavenRoot {
+            pom: root_pom.to_path_buf(),
+            jdk_version: None,
+            use_cli: true,
+            windows: Vec::new(),
+        };
+        let (mut imports, deferred) = super::import_deferring_with(vec![root], setup.clone());
+        (imports.pop().unwrap().unwrap(), deferred)
+    }
+
+    #[test]
+    fn deferred_maven_runs_after_the_static_import() {
+        let dir = temp_dir("deferred");
+        let repo = dir.join("repo");
+        install(&repo, "lib", "");
+        let root = reactor(
+            &dir,
+            &(dep("lib", "") + &dep("late", "") + &dep("absent", "")),
+        );
+        let setup = ResolvedSetup {
+            repo: repo.clone(),
+            settings: None,
+            profiles: Vec::new(),
+        };
+        let stub = move |command: &std::process::Command| {
+            if command.get_args().any(|arg| arg == "dependency:resolve") {
+                install(&repo, "late", "");
+            }
+            String::new()
+        };
+        crate::maven_settings::MAVEN_STUB.with(|s| *s.borrow_mut() = Some(Box::new(stub)));
+        let names = |import: &MavenImport| -> Vec<String> {
+            import.libraries.iter().map(|l| l.name.clone()).collect()
+        };
+
+        let before = maven_runs();
+        let (import, deferred) = import_deferring(&root, &setup);
+        assert_eq!(maven_runs(), before);
+        assert_eq!(names(&import), ["g:lib:1"]);
+        assert!(import.notes.into_messages().is_empty());
+        let deferred = deferred.unwrap();
+        assert!(deferred.module_dirs().contains(&dir.join("app")));
+
+        // 取消了的运行什么都不留下
+        let cancel = MavenCancel::default();
+        cancel.cancel();
+        assert!(deferred.run(&cancel).is_none());
+        assert_eq!(maven_runs(), before);
+
+        let (_, deferred) = import_deferring(&root, &setup);
+        let outcome = deferred.unwrap().run(&MavenCancel::default()).unwrap();
+        assert_eq!(maven_runs(), before + 2);
+        assert!(outcome.changed);
+        assert!(outcome.messages[0].contains("g:absent:1"));
+
+        // 下次导入直接用它的结果
+        let (import, deferred) = import_deferring(&root, &setup);
+        assert_eq!(maven_runs(), before + 2);
+        assert!(deferred.is_none());
+        assert_eq!(names(&import), ["g:lib:1", "g:late:1"]);
+        crate::maven_settings::MAVEN_STUB.with(|s| *s.borrow_mut() = None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_failed_deferred_run_changes_nothing() {
+        let dir = temp_dir("deferred-failed");
+        let repo = dir.join("repo");
+        let root = reactor(&dir, &dep("absent", ""));
+        let setup = ResolvedSetup {
+            repo,
+            settings: None,
+            profiles: Vec::new(),
+        };
+        let (_, deferred) = import_deferring(&root, &setup);
+        let outcome = deferred.unwrap().run(&MavenCancel::default()).unwrap();
+        assert!(!outcome.changed);
+        assert_eq!(outcome.messages.len(), 2, "{:?}", outcome.messages);
+        let (_, deferred) = import_deferring(&root, &setup);
+        assert!(deferred.is_none());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
