@@ -45,14 +45,21 @@ const ALLOWED: &[(&str, &[&str])] = &[
         &[
             "ide-completion/completions.rs::types_in_scope",
             "ide-completion/completions.rs::unimported_qualifier_members",
+            "ide-db/search.rs::search_scope",
+            "ide-db/symbol_index.rs::library_enums",
             "ide-db/symbol_index.rs::search_static_members",
             "ide-db/symbol_index.rs::search_symbols",
+            "ide-db/symbol_index.rs::source_enums_with_constant",
             "ide-db/symbol_index.rs::static_member_owners",
+            "hir-def/index.rs::source_subclasses",
             "ide/assists.rs::add_import",
+            "ide/change_signature.rs::search_files",
             "ide/endpoints.rs::combine_endpoints",
             "ide/endpoints.rs::endpoints_in",
             "ide/hierarchy.rs::subtypes",
             "ide/lib.rs::workspace_files",
+            "ide/move_class.rs::check_package_access",
+            "ide/navigation.rs::all_subclasses",
             "java-analyzer/handlers.rs::workspace_diagnostic",
         ],
     ),
@@ -88,18 +95,6 @@ const ALLOWED: &[(&str, &[&str])] = &[
             "ide/extract_superclass.rs::destination_exists",
             "ide/lib.rs::class_stub_outside_class_path",
             "ide/library.rs::source_class_file",
-        ],
-    ),
-    (
-        "重命名和其他重构还没有按窗口筛，只读的请求已经筛了（#968 第 2 个 PR）",
-        &[
-            "hir-def/index.rs::source_subclasses",
-            "ide-db/search.rs::search_scope",
-            "ide-db/symbol_index.rs::library_enums",
-            "ide-db/symbol_index.rs::source_enums_with_constant",
-            "ide/change_signature.rs::search_files",
-            "ide/move_class.rs::check_package_access",
-            "ide/navigation.rs::all_subclasses",
         ],
     ),
     (
@@ -236,11 +231,24 @@ fn enumeration_scan_finds_new_sites() {
 
 /// 按窗口的范围筛的请求。补全里的 Spring 配置键还没有筛，见 [`ALLOWED`]。
 const WINDOW: &[&str] = &[
+    "lsp_ext::ChangeSignature",
+    "lsp_ext::ExtractSuperclass",
+    "lsp_ext::IntroduceParameterObject",
+    "lsp_ext::IntroduceParameterObjectInfo",
+    "lsp_ext::InvertBoolean",
+    "lsp_ext::InvertBooleanInfo",
+    "lsp_ext::Move",
+    "lsp_ext::PullUp",
+    "lsp_ext::PullUpInfo",
+    "lsp_ext::PushDown",
+    "lsp_ext::PushDownInfo",
     "req::CallHierarchyIncomingCalls",
     "req::CodeActionRequest",
     "req::CodeActionResolveRequest",
     "req::Completion",
+    "req::Rename",
     "req::TypeHierarchySubtypes",
+    "req::WillRenameFiles",
     "req::WorkspaceDiagnosticRequest",
     "req::WorkspaceSymbolRequest",
 ];
@@ -250,8 +258,11 @@ const NOT_WINDOW: &[(&str, &[&str])] = &[
     (
         "只看一个文件，名字按这个文件自己的依赖解析",
         &[
+            "lsp_ext::ChangeSignatureInfo",
             "lsp_ext::ExtractInterface",
             "lsp_ext::ExtractInterfaceInfo",
+            "lsp_ext::ExtractSuperclassInfo",
+            "lsp_ext::MoveInfo",
             "req::CallHierarchyOutgoingCalls",
             "req::CallHierarchyPrepare",
             "req::DocumentHighlightRequest",
@@ -290,21 +301,7 @@ const NOT_WINDOW: &[(&str, &[&str])] = &[
 
 /// 还和 `main` 一样看得到所有窗口的请求。
 const NOT_YET: &[&str] = &[
-    "lsp_ext::ChangeSignature",
-    "lsp_ext::ChangeSignatureInfo",
-    "lsp_ext::ExtractSuperclass",
-    "lsp_ext::ExtractSuperclassInfo",
     "lsp_ext::FindUsages",
-    "lsp_ext::IntroduceParameterObject",
-    "lsp_ext::IntroduceParameterObjectInfo",
-    "lsp_ext::InvertBoolean",
-    "lsp_ext::InvertBooleanInfo",
-    "lsp_ext::Move",
-    "lsp_ext::MoveInfo",
-    "lsp_ext::PullUp",
-    "lsp_ext::PullUpInfo",
-    "lsp_ext::PushDown",
-    "lsp_ext::PushDownInfo",
     "lsp_ext::SpringAopAdvised",
     "lsp_ext::SpringAopMarkers",
     "lsp_ext::SpringBeanMarkers",
@@ -317,8 +314,6 @@ const NOT_YET: &[&str] = &[
     "req::GotoImplementation",
     "req::HoverRequest",
     "req::References",
-    "req::Rename",
-    "req::WillRenameFiles",
 ];
 
 /// `dispatch_now` 里登记的请求。

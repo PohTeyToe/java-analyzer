@@ -160,12 +160,13 @@ pub(crate) fn library_target(
 /// 所有窗口里的引用：重构还没有按窗口筛。
 pub(crate) fn find_all_refs(
     db: &dyn Db,
+    window: WindowScope,
     position: FilePosition,
     include_declaration: bool,
 ) -> Option<Vec<ReferenceItem>> {
     find_all_refs_cached(
         db,
-        WindowScope::All,
+        window,
         &UsageCache::default(),
         position,
         include_declaration,

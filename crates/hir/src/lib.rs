@@ -25,7 +25,7 @@ pub use hir_def::{
     package_exists, package_visible_from, param_null_annotation, permitted_subclasses,
     release_class_keys, resolve_import_class_visible, resolve_qualified_class,
     resolve_qualified_class_from, resolve_qualified_class_visible, resolve_simple_type,
-    resolve_type_path, source_class_index, source_direct_subtypes, source_map, source_subclasses,
+    resolve_type_path, source_class_index, class_in_scope, source_direct_subtypes, source_map, source_subclasses,
     subpackages, workspace_item_trees, AccessorKind, AnnotationTargets, BinaryAnnotation,
     ClassData, ClassHeader, ClassId, ClassKey, ClassKind, ClassOrigin, FieldConstant, FieldData,
     FieldId, FieldRef, FileScope, GenericOwner, Import, ItemTree, MethodData, MethodId, MethodRef,

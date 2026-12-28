@@ -23,7 +23,7 @@
 //!
 //! 方法引用只在形参列表没变（只改了名字、返回类型或形参名）时改名；否则拒绝并说明位置。
 
-use base_db::{Db, SourceFile};
+use base_db::{Db, SourceFile, WindowScope};
 use hir::{
     class_data, infer, is_assignable, method_sig, ClassId, ClassKind, Definition, LocalData,
     LocalKind, MethodId, Resolution, Semantics, Ty, Visibility,
@@ -773,6 +773,7 @@ fn local_in_scope(root: &SyntaxNode, local: &LocalData, offset: TextSize) -> boo
 
 pub(crate) fn change_signature(
     db: &dyn Db,
+    window: WindowScope,
     range: FileRange,
     tracker: &SignatureTracker,
 ) -> Option<SignatureUpdate> {
@@ -812,7 +813,7 @@ pub(crate) fn change_signature(
     if old.is_ctor != new.is_ctor || old.same_as(&new) {
         return None;
     }
-    let change = Refactoring::new(db, file, &decl, &old, &new).and_then(|r| r.run());
+    let change = Refactoring::new(db, window, file, &decl, &old, &new).and_then(|r| r.run());
     if change.as_ref().is_ok_and(|c| c.is_empty()) {
         return None;
     }
@@ -1028,15 +1029,17 @@ fn body_local_conflict(
 /// `java-analyzer/changeSignature` 的底层查询：用当前文本和对话框的签名重新计算。
 pub(crate) fn change_signature_edit(
     db: &dyn Db,
+    window: WindowScope,
     position: crate::FilePosition,
     request: &ChangeSignatureRequest,
 ) -> Result<SourceChange, String> {
-    change_signature_edit_with(db, position, request, None)
+    change_signature_edit_with(db, window, position, request, None)
 }
 
 /// `pack` 不为空时是 Introduce Parameter Object：请求里新增的那个形参由 `pack` 里的实参打包而成。
 fn change_signature_edit_with(
     db: &dyn Db,
+    window: WindowScope,
     position: crate::FilePosition,
     request: &ChangeSignatureRequest,
     pack: Option<&Pack>,
@@ -1209,7 +1212,7 @@ fn change_signature_edit_with(
         .unwrap_or_else(|| header.end());
     let range = TextRange::new(header.start(), end);
     let current = &file.text(db)[usize::from(range.start())..usize::from(range.end())];
-    let mut refactoring = Refactoring::new(db, file, &decl, &old, &new)?;
+    let mut refactoring = Refactoring::new(db, window, file, &decl, &old, &new)?;
     if let Some(pack) = pack {
         refactoring.mapping = mapping;
         refactoring.pack = Some(pack.clone());
@@ -1222,6 +1225,7 @@ fn change_signature_edit_with(
 
 struct Refactoring<'a> {
     db: &'a dyn Db,
+    window: WindowScope,
     sema: Semantics<'a>,
     file: SourceFile,
     decl: SyntaxNode,
@@ -1252,6 +1256,7 @@ struct Refactoring<'a> {
 impl<'a> Refactoring<'a> {
     fn new(
         db: &'a dyn Db,
+        window: WindowScope,
         file: SourceFile,
         decl: &SyntaxNode,
         old: &'a Sig,
@@ -1288,7 +1293,7 @@ impl<'a> Refactoring<'a> {
         let overridable = !method_data.is_constructor && !method_data.flags.is_static() && !private;
         let mut family = vec![method];
         if overridable {
-            family.extend(old_family(db, method, &old.name, &old_tys));
+            family.extend(old_family(db, window, method, &old.name, &old_tys));
         }
         for member in &family[1..] {
             let is_source = class_data(db, member.class).is_some_and(|d| d.is_source);
@@ -1306,6 +1311,7 @@ impl<'a> Refactoring<'a> {
         family_classes.dedup();
         Ok(Refactoring {
             db,
+            window,
             sema,
             file,
             decl: decl.clone(),
@@ -1378,9 +1384,7 @@ impl<'a> Refactoring<'a> {
                 .iter()
                 .map(|class| (*class, SmolStr::new(&self.old.name), self.old.params.len()))
                 .collect();
-            for (file, method) in
-                diamond_anonymous_overrides_by_key(db, base_db::WindowScope::All, &keys)
-            {
+            for (file, method) in diamond_anonymous_overrides_by_key(db, self.window, &keys) {
                 let root = base_db::parse(db, file).syntax_node();
                 if let Some(member_decl) = covering_decl(&root, method.full_range) {
                     self.rewrite_override(file, &member_decl)?;
@@ -1404,7 +1408,7 @@ impl<'a> Refactoring<'a> {
     /// 构造器新增了必填形参时，把实参补进这些隐式调用。
     fn rewrite_implicit_super_calls(&mut self) -> Result<(), String> {
         let db = self.db;
-        for class in all_subclasses(db, base_db::WindowScope::All, self.method.class) {
+        for class in all_subclasses(db, self.window, self.method.class) {
             if class == self.method.class
                 || !hir::direct_supers(db, class).contains(&self.method.class)
             {
@@ -1955,6 +1959,7 @@ impl<'a> Refactoring<'a> {
             .files(db)
             .workspace_files()
             .into_iter()
+            .filter(|(id, _)| self.window.has_file(db, *id))
             .map(|(_, file)| file)
             .collect()
     }
@@ -2689,7 +2694,13 @@ fn in_local_class(db: &dyn Db, class: ClassId) -> bool {
 }
 
 /// 按旧签名（名字、参数个数和类型）和 `method` 处在同一条覆写链上的其它方法。
-fn old_family(db: &dyn Db, method: MethodId, name: &str, old_tys: &[Ty]) -> Vec<MethodId> {
+fn old_family(
+    db: &dyn Db,
+    window: WindowScope,
+    method: MethodId,
+    name: &str,
+    old_tys: &[Ty],
+) -> Vec<MethodId> {
     let matches = |candidate: MethodId| -> bool {
         let Some(data) = class_data(db, candidate.class) else {
             return false;
@@ -2727,7 +2738,7 @@ fn old_family(db: &dyn Db, method: MethodId, name: &str, old_tys: &[Ty]) -> Vec<
     let mut roots: Vec<ClassId> = vec![method.class];
     roots.extend(res.iter().map(|m| m.class));
     for root in roots {
-        for sub in all_subclasses(db, base_db::WindowScope::All, root) {
+        for sub in all_subclasses(db, window, root) {
             let Some(data) = class_data(db, sub) else {
                 continue;
             };

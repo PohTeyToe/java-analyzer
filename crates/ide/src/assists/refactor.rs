@@ -1182,7 +1182,7 @@ pub(super) fn remove_unused_parameter(ctx: &AssistCtx<'_>, out: &mut Vec<Assist>
 
     let mut edits: Vec<(FileId, TextEdit)> =
         vec![(ctx.file_id, TextEdit::replace(decl_removal, ""))];
-    for reference in find_references(db, &Definition::Method(method)) {
+    for reference in find_references(db, ctx.window, &Definition::Method(method)) {
         let Some(file) = base_db::source_file(db, reference.file_id) else {
             return;
         };
@@ -1979,7 +1979,7 @@ pub(super) fn inline_method(ctx: &AssistCtx<'_>, out: &mut Vec<Assist>) {
         ));
     }
 
-    let references = find_references(db, &Definition::Method(method));
+    let references = find_references(db, ctx.window, &Definition::Method(method));
     if references.is_empty() {
         return;
     }
@@ -2260,7 +2260,7 @@ pub(super) fn move_parameter(ctx: &AssistCtx<'_>, out: &mut Vec<Assist>) {
     if overloaded {
         return;
     }
-    let references = find_references(db, &Definition::Method(method));
+    let references = find_references(db, ctx.window, &Definition::Method(method));
 
     for (other, id, label) in [
         (

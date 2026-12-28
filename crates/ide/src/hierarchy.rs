@@ -11,8 +11,8 @@ use syntax::{SyntaxKind, TextRange};
 
 use crate::{
     navigation::{
-        definition_at, diamond_anonymous_navs, is_source_in_scope, library_copy_in_scope,
-        position_file, to_nav, NavigationTarget,
+        definition_at, diamond_anonymous_navs, library_copy_in_scope, position_file, to_nav,
+        NavigationTarget,
     },
     DefKey, FilePosition,
 };
@@ -114,10 +114,7 @@ pub(crate) fn incoming_calls(
     // 类本身作为调用层级的起点时（没有写构造器），只算创建实例的地方，不算类型引用
     let instances_only = matches!(def, Definition::Class(_));
     let mut edges = Vec::new();
-    for reference in find_references(db, &def) {
-        if !scope.has_usages_in(db, reference.file_id) {
-            continue;
-        }
+    for reference in find_references(db, scope, &def) {
         let Some(file) = base_db::source_file(db, reference.file_id) else {
             continue;
         };
@@ -219,7 +216,7 @@ pub(crate) fn subtypes(
         // 复用"父类型 → 直接子类型"索引，不要为一次请求遍历工作区里的每个类。
         for candidate in source_direct_subtypes(db).get(&class).into_iter().flatten() {
             // 局部类和匿名类也列出（匿名类用 `new X() {…}` 当名字）
-            if *candidate != class && is_source_in_scope(db, scope, *candidate) {
+            if *candidate != class && hir::class_in_scope(db, scope, *candidate) {
                 res.extend(to_nav(db, &Definition::Class(*candidate)));
             }
         }

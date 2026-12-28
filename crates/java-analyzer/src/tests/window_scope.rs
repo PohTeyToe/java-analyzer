@@ -1184,3 +1184,176 @@ fn clients_and_servers_are_matched_within_the_window() {
     drop((other, own));
     daemon.join();
 }
+
+const SHAPE: &str = "package core;\n\npublic class Shape {\n    public boolean open;\n\n    public void scale(int factor) {}\n\n    void go() {\n        scale(1);\n        open = true;\n    }\n\n    public static class Kind {}\n\n    public static int area(int unit) { return 1; }\n}\n";
+
+/// `Shape` 在 `core` 里，另一个工程 `user` 用它、继承它。
+fn shapes() -> TempProject {
+    project(&[
+        file("core/pom.xml", pom("ja.shape", "", "core", &[])),
+        file("core/src/main/java/core/Shape.java", SHAPE),
+        file(
+            "core/src/main/java/core/Round.java",
+            "package core;\n\npublic class Round extends Shape {}\n",
+        ),
+        file("user/pom.xml", pom("ja.shape", "", "user", &["core"])),
+        file("user/src/main/java/user/Use.java", USE_SHAPE),
+    ])
+}
+
+const USE_SHAPE: &str = "package user;\n\nimport core.Shape;\n\nclass Use extends Shape {\n    void use(Shape shape) {\n        shape.scale(2);\n        shape.open = false;\n        shape.missing(3);\n        new Shape.Kind();\n        Shape.area(4);\n    }\n}\n";
+
+/// 声明所在的窗口没有打开用它的工程时，重命名和其他重构不改那个工程的文件，和单独打开时一样；
+/// 两个工程都打开的窗口照旧一起改。
+#[test]
+fn refactorings_stay_in_the_window() {
+    let project = shapes();
+    let url = project.url("core/src/main/java/core/Shape.java");
+    let moved = project.url("core/src/main/java/core/part/Shape.java");
+    let probe = |client: &mut Client| -> Vec<(&str, String)> {
+        client.open(&url, SHAPE);
+        let at = |needle: &str, extra: Value| {
+            let mut params = json!({
+                "textDocument": { "uri": url },
+                "position": position_of(SHAPE, needle, 0, 0),
+            });
+            let extra = extra.as_object().unwrap().clone();
+            params.as_object_mut().unwrap().extend(extra);
+            params
+        };
+        let requests = [
+            (
+                "rename class",
+                "textDocument/rename",
+                at("Kind", json!({ "newName": "Sort" })),
+            ),
+            (
+                "rename method",
+                "textDocument/rename",
+                at("scale", json!({ "newName": "grow" })),
+            ),
+            (
+                "rename field",
+                "textDocument/rename",
+                at("open", json!({ "newName": "shut" })),
+            ),
+            (
+                "change signature",
+                "java-analyzer/changeSignature",
+                at(
+                    "scale",
+                    json!({
+                        "modifier": "public",
+                        "returnType": "void",
+                        "methodName": "scale",
+                        "parameters": [
+                            { "name": "factor", "type": "int" },
+                            { "name": "round", "type": "boolean", "defaultValue": "false" },
+                        ],
+                    }),
+                ),
+            ),
+            (
+                "invert boolean",
+                "java-analyzer/invertBoolean",
+                at("open", json!({ "newName": "closed" })),
+            ),
+            (
+                "push down targets",
+                "java-analyzer/pushDownInfo",
+                at("Shape", json!({})),
+            ),
+            (
+                "move file",
+                "workspace/willRenameFiles",
+                json!({ "files": [{ "oldUri": url, "newUri": moved }] }),
+            ),
+        ];
+        let mut found: Vec<(&str, String)> = requests
+            .into_iter()
+            .map(|(name, method, params)| (name, client.request_raw(method, params).to_string()))
+            .collect();
+        found.push((
+            "remove parameter",
+            action_edit(client, &url, SHAPE, "unit", "unit"),
+        ));
+        found
+    };
+    let daemon = daemon();
+    let [core, user] = ["core", "user"].map(|root| project.path(root));
+    let mut both = maven_roots(&daemon, &[&core, &user]);
+    let mut own = maven_roots(&daemon, &[&core]);
+    let in_user = |text: &str| text.contains("/user/") || text.contains("user.Use");
+    for (window, roots, expected) in [
+        (&mut own, vec![&*core], false),
+        (&mut both, vec![&*core, &*user], true),
+    ] {
+        let found = probe(window);
+        for (name, edit) in &found {
+            assert_eq!(in_user(edit), expected, "{name}: {edit}");
+            assert!(edit.contains("/core/") || edit.contains("Round"), "{name}: {edit}");
+        }
+        assert_eq!(found, alone(&roots, probe));
+    }
+    drop((both, own));
+    daemon.join();
+}
+
+/// `needle` 处标题里有 `title` 的代码操作的修改。
+fn action_edit(client: &mut Client, url: &Url, text: &str, needle: &str, title: &str) -> String {
+    let at = position_of(text, needle, 0, 1);
+    let actions = client.request_raw(
+        "textDocument/codeAction",
+        json!({
+            "textDocument": { "uri": url },
+            "range": { "start": at, "end": at },
+            "context": { "diagnostics": [] },
+        }),
+    );
+    let actions = actions.as_array().cloned().unwrap_or_default();
+    let action = actions
+        .iter()
+        .find(|action| action["title"].as_str().unwrap().contains(title));
+    let Some(action) = action else {
+        panic!("no `{title}` in {actions:?}");
+    };
+    match action.get("edit") {
+        Some(edit) => edit.to_string(),
+        None => client.request_raw("codeAction/resolve", action.clone())["edit"].to_string(),
+    }
+}
+
+/// 声明在别的窗口的工程里：这个窗口不能去改它，单独打开时那里根本没有。
+#[test]
+fn declarations_of_another_window_are_not_changed() {
+    let project = shapes();
+    let url = project.url("user/src/main/java/user/Use.java");
+    let daemon = daemon();
+    let core = maven_roots(&daemon, &[&project.path("core")]);
+    let mut user = maven_roots(&daemon, &[&project.path("user")]);
+    user.open(&url, USE_SHAPE);
+    for needle in ["Shape;", "scale(2)", "open = false"] {
+        let id = user.send_request(
+            "textDocument/rename",
+            json!({
+                "textDocument": { "uri": url },
+                "position": position_of(USE_SHAPE, needle, 0, 1),
+                "newName": "renamed",
+            }),
+        );
+        let response = user.wait_response(&id);
+        assert!(response.error.is_some(), "{needle}: {response:?}");
+    }
+    let at = position_of(USE_SHAPE, "missing", 0, 1);
+    let actions = user.request_raw(
+        "textDocument/codeAction",
+        json!({
+            "textDocument": { "uri": url },
+            "range": { "start": at, "end": at },
+            "context": { "diagnostics": [] },
+        }),
+    );
+    assert!(!actions.to_string().contains("/core/"), "{actions}");
+    drop((core, user));
+    daemon.join();
+}

@@ -11,7 +11,7 @@
 //! 拒绝这类引用、跨文件的包私有类型使用和移到默认包的外部使用；编辑器的
 //! `workspace/willRenameFiles` 用不检查的 `move_files`，因为客户端无论如何都会移动文件。
 
-use base_db::{Db, SourceFile};
+use base_db::{Db, SourceFile, WindowScope};
 use hir::{Definition, Semantics, Visibility};
 use ide_db::{
     definition_flags,
@@ -230,6 +230,7 @@ fn implicit_super_constructor(
 /// overloads and classes). A simultaneous move of both sides is still valid.
 fn check_package_access(
     db: &dyn Db,
+    window: WindowScope,
     sema: &Semantics<'_>,
     moves: &[(FileId, String)],
     push: &mut impl FnMut(String),
@@ -268,6 +269,9 @@ fn check_package_access(
         }
     }
     for (id, file) in base_db::workspace(db).files(db).workspace_files() {
+        if !window.has_file(db, id) {
+            continue;
+        }
         let package = hir::item_tree(db, file).package.clone();
         if !split_packages.contains(&package) {
             continue;
@@ -360,6 +364,7 @@ fn check_package_access(
 
 fn check_moves(
     db: &dyn Db,
+    window: WindowScope,
     sema: &Semantics<'_>,
     moves: &[(FileId, String)],
 ) -> Result<(), Vec<String>> {
@@ -402,7 +407,7 @@ fn check_moves(
                 .unwrap_or_default();
             let package_private =
                 definition_flags(db, &definition).visibility() == Visibility::Package;
-            for reference in find_references_with_docs(db, &definition) {
+            for reference in find_references_with_docs(db, window, &definition) {
                 let Some(user) = base_db::source_file(db, reference.file_id) else {
                     continue;
                 };
@@ -434,7 +439,7 @@ fn check_moves(
             }
         }
     }
-    check_package_access(db, sema, moves, &mut push);
+    check_package_access(db, window, sema, moves, &mut push);
     if errors.is_empty() {
         Ok(())
     } else {
@@ -443,24 +448,34 @@ fn check_moves(
 }
 
 /// 把 `file_id` 移到包 `new_package`（点分形式，空串表示默认包）需要的修改。
-pub(crate) fn move_to_package(db: &dyn Db, file_id: FileId, new_package: &str) -> SourceChange {
-    move_files(db, &[(file_id, new_package.to_owned())])
+pub(crate) fn move_to_package(
+    db: &dyn Db,
+    window: WindowScope,
+    file_id: FileId,
+    new_package: &str,
+) -> SourceChange {
+    move_files(db, window, &[(file_id, new_package.to_owned())])
 }
 
 /// 同 `move_to_package`，但先检查无法安全改写的用法。
 pub(crate) fn move_to_package_checked(
     db: &dyn Db,
+    window: WindowScope,
     file_id: FileId,
     new_package: &str,
 ) -> Result<SourceChange, Vec<String>> {
     let moves = [(file_id, new_package.to_owned())];
-    check_moves(db, &Semantics::new(db), &moves)?;
-    Ok(move_files(db, &moves))
+    check_moves(db, window, &Semantics::new(db), &moves)?;
+    Ok(move_files(db, window, &moves))
 }
 
 /// 一起移动一批文件（移动 / 重命名整个目录时）：互相引用的文件按移动后的包处理，
 /// 不会给已经在同一个新包里的类补 import。
-pub(crate) fn move_files(db: &dyn Db, moves: &[(FileId, String)]) -> SourceChange {
+pub(crate) fn move_files(
+    db: &dyn Db,
+    window: WindowScope,
+    moves: &[(FileId, String)],
+) -> SourceChange {
     let sema = Semantics::new(db);
     // 被移动的文件 → 新包；被移动的类 → 新包
     let new_package_of_file: FxHashMap<FileId, &str> =
@@ -487,6 +502,7 @@ pub(crate) fn move_files(db: &dyn Db, moves: &[(FileId, String)]) -> SourceChang
     for (file_id, new_package) in moves {
         move_one(
             db,
+            window,
             &sema,
             *file_id,
             new_package,
@@ -584,15 +600,17 @@ fn replace_package_with_imports(text: &str, decl: TextRange, edits: &mut Vec<Tex
 /// 同 `move_files`，但先检查全限定引用、包私有类型和默认包的使用。
 pub(crate) fn move_files_checked(
     db: &dyn Db,
+    window: WindowScope,
     moves: &[(FileId, String)],
 ) -> Result<SourceChange, Vec<String>> {
-    check_moves(db, &Semantics::new(db), moves)?;
-    Ok(move_files(db, moves))
+    check_moves(db, window, &Semantics::new(db), moves)?;
+    Ok(move_files(db, window, moves))
 }
 
 #[allow(clippy::too_many_arguments)]
 fn move_one(
     db: &dyn Db,
+    window: WindowScope,
     sema: &Semantics<'_>,
     file_id: FileId,
     new_package: &str,
@@ -644,7 +662,7 @@ fn move_one(
         let old_fqn = qualify(&old_package, &name);
         let new_fqn = qualify(new_package, &name);
 
-        let refs = find_references_with_docs(db, &Definition::Class(class));
+        let refs = find_references_with_docs(db, window, &Definition::Class(class));
         let mut user_files: FxHashSet<FileId> = FxHashSet::default();
         for reference in &refs {
             if reference.file_id != file_id {

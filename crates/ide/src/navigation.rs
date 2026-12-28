@@ -495,13 +495,6 @@ pub(crate) fn library_copy_in_scope(
     ide_db::symbol_index::copy_in_scope(db, scope, platform, binary_name).map(|(class, _)| class)
 }
 
-/// 源码里声明的类 `class` 是否在 `scope` 里。
-pub(crate) fn is_source_in_scope(db: &dyn Db, scope: WindowScope, class: ClassId) -> bool {
-    scope == WindowScope::All
-        || hir::class_source_file(db, class)
-            .is_some_and(|file| scope.has_file(db, file.file_id(db)))
-}
-
 /// `class` 在 `scope` 里的所有（直接和间接）子类型：工作区源码里的，加上依赖库里的。
 pub(crate) fn all_subclasses(db: &dyn Db, scope: WindowScope, class: ClassId) -> Vec<ClassId> {
     let mut res = Vec::new();
@@ -509,8 +502,8 @@ pub(crate) fn all_subclasses(db: &dyn Db, scope: WindowScope, class: ClassId) ->
     seen.insert(class);
 
     // 工作区源码里的局部类和匿名类也算（跳转时匿名类用 `new X() {…}` 当名字）
-    for candidate in hir::source_subclasses(db, class) {
-        if seen.insert(candidate) && is_source_in_scope(db, scope, candidate) {
+    for candidate in hir::source_subclasses(db, scope, class) {
+        if seen.insert(candidate) {
             res.push(candidate);
         }
     }
@@ -544,7 +537,7 @@ pub(crate) fn all_subclasses(db: &dyn Db, scope: WindowScope, class: ClassId) ->
         }
         for candidate in source_subs.get(&current).into_iter().flatten() {
             if seen.insert(*candidate) {
-                if is_source_in_scope(db, scope, *candidate) {
+                if hir::class_in_scope(db, scope, *candidate) {
                     res.push(*candidate);
                 }
                 queue.push(*candidate);

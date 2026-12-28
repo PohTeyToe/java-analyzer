@@ -10,7 +10,7 @@
 //! the declaring class. References are rewritten in the same edit; uses that cannot be
 //! rewritten safely are left in place and reported as warnings with a location.
 
-use base_db::{workspace, Db, SourceFile};
+use base_db::{workspace, Db, SourceFile, WindowScope};
 use hir::{
     class_data, field_ty, is_subclass_of, method_sig, outermost_class, resolve_simple_type,
     ClassId, ClassKind, Definition, Modifiers, Semantics, Ty, TypeNs, Visibility,
@@ -1303,13 +1303,14 @@ fn enclosing_class_at(
 /// referencing class must be able to access the target and its outer chain.
 fn check_refs_can_access_target(
     db: &dyn Db,
+    window: WindowScope,
     def: &Definition,
     target: ClassId,
     skip_decl: Option<(crate::FileId, TextRange)>,
 ) -> Result<(), Vec<String>> {
     let platform = hir::Platform::of_class(db, target);
     let sema = Semantics::new(db);
-    let refs = ide_db::search::find_references(db, def);
+    let refs = ide_db::search::find_references(db, window, def);
     let mut roots: FxHashMap<crate::FileId, SyntaxNode> = FxHashMap::default();
     let binary = target.binary_name(db).to_string();
     let mut chain = vec![target];
@@ -1509,6 +1510,7 @@ fn target_has_static_method(db: &dyn Db, target: ClassId, method: hir::MethodId)
 #[allow(clippy::too_many_arguments)]
 fn rewrite_static_refs(
     db: &dyn Db,
+    window: WindowScope,
     sema: &Semantics<'_>,
     def: &Definition,
     source: &ClassAt,
@@ -1518,7 +1520,7 @@ fn rewrite_static_refs(
     builder: &mut Builder,
     warnings: &mut Vec<HierarchyWarning>,
 ) {
-    let refs = ide_db::search::find_references(db, def);
+    let refs = ide_db::search::find_references(db, window, def);
     // Files whose explicit static import of this member we will rewrite.
     let sibling_overload = matches!(def, Definition::Method(method)
     if class_data(db, method.class).is_some_and(|data| {
@@ -1711,6 +1713,7 @@ fn rewrite_static_refs(
 
 fn static_member_edit(
     db: &dyn Db,
+    window: WindowScope,
     platform: hir::Platform,
     movable: &Movable,
     destination: &str,
@@ -1789,6 +1792,7 @@ fn static_member_edit(
     // References rewritten to `Target.member` must be able to name the target.
     check_refs_can_access_target(
         db,
+        window,
         &def,
         target_class,
         Some((source.file.file_id(db), decl_syntax.text_range())),
@@ -1916,6 +1920,7 @@ fn static_member_edit(
     insert_decl_text(&mut builder, db, &target, &text, &own_indent)?;
     rewrite_static_refs(
         db,
+        window,
         &sema,
         &def,
         source,
@@ -2024,6 +2029,7 @@ pub(crate) fn package_rename(
 
 fn package_edit(
     db: &dyn Db,
+    window: WindowScope,
     movable: &Movable,
     destination: &str,
 ) -> Result<MoveEdit, Vec<String>> {
@@ -2050,7 +2056,7 @@ fn package_edit(
         )));
     }
     let mut change =
-        crate::move_class::move_to_package_checked(db, at.file.file_id(db), destination)?;
+        crate::move_class::move_to_package_checked(db, window, at.file.file_id(db), destination)?;
     let rename = package_rename(db, at.file, &current, destination).map_err(fail)?;
     change.file_renames.push((at.file.file_id(db), rename));
     Ok((change, Vec::new()))
@@ -2131,6 +2137,7 @@ fn expr_for_moved_type(
 #[allow(clippy::too_many_arguments)]
 fn rewrite_type_refs(
     db: &dyn Db,
+    window: WindowScope,
     sema: &Semantics<'_>,
     moved: ClassId,
     moved_decl_range: TextRange,
@@ -2140,7 +2147,7 @@ fn rewrite_type_refs(
     warnings: &mut Vec<HierarchyWarning>,
 ) {
     let def = Definition::Class(moved);
-    let refs = ide_db::search::find_references_with_docs(db, &def);
+    let refs = ide_db::search::find_references_with_docs(db, window, &def);
     let mut roots: FxHashMap<crate::FileId, SyntaxNode> = FxHashMap::default();
     for reference in &refs {
         let Some(file) = base_db::source_file(db, reference.file_id) else {
@@ -2299,6 +2306,7 @@ fn rewrite_type_refs(
 
 fn type_to_class_edit(
     db: &dyn Db,
+    window: WindowScope,
     platform: hir::Platform,
     movable: &Movable,
     destination: &str,
@@ -2377,6 +2385,7 @@ fn type_to_class_edit(
     check_outer_instance_refs(db, &sema, at)?;
     check_refs_can_access_target(
         db,
+        window,
         &Definition::Class(at.class),
         target_class,
         Some((at.file.file_id(db), at.decl.syntax().text_range())),
@@ -2436,6 +2445,7 @@ fn type_to_class_edit(
     };
     rewrite_type_refs(
         db,
+        window,
         &sema,
         at.class,
         at.decl.syntax().text_range(),
@@ -2660,9 +2670,14 @@ fn is_java_identifier(name: &str) -> bool {
         && SyntaxKind::from_keyword(name).is_none()
 }
 
-fn has_external_refs(db: &dyn Db, sema: &Semantics<'_>, class: ClassId) -> bool {
+fn has_external_refs(
+    db: &dyn Db,
+    window: WindowScope,
+    sema: &Semantics<'_>,
+    class: ClassId,
+) -> bool {
     let package = package_of(db, class);
-    ide_db::search::find_references(db, &Definition::Class(class))
+    ide_db::search::find_references(db, window, &Definition::Class(class))
         .iter()
         .any(|reference| {
             base_db::source_file(db, reference.file_id).is_some_and(|file| {
@@ -2678,6 +2693,7 @@ fn has_external_refs(db: &dyn Db, sema: &Semantics<'_>, class: ClassId) -> bool 
 
 fn type_to_new_file_edit(
     db: &dyn Db,
+    window: WindowScope,
     movable: &Movable,
     name: &str,
 ) -> Result<MoveEdit, Vec<String>> {
@@ -2751,7 +2767,7 @@ fn type_to_new_file_edit(
             }
         )));
     }
-    let external_refs = has_external_refs(db, &sema, at.class);
+    let external_refs = has_external_refs(db, window, &sema, at.class);
     if name != simple
         && (definition_flags(db, &Definition::Class(at.class)).visibility() == Visibility::Public
             || external_refs)
@@ -2814,6 +2830,7 @@ fn type_to_new_file_edit(
     };
     rewrite_type_refs(
         db,
+        window,
         &sema,
         at.class,
         at.decl.syntax().text_range(),
@@ -3087,6 +3104,7 @@ fn needs_public_for_refs(
 #[allow(clippy::too_many_lines)]
 fn instance_method_edit(
     db: &dyn Db,
+    window: WindowScope,
     movable: &Movable,
     destination: &MoveDestination,
 ) -> Result<MoveEdit, Vec<String>> {
@@ -3305,17 +3323,16 @@ fn instance_method_edit(
             )));
         }
         let params = erased_params(db, platform, &method_sig(db, method).params);
-        let overrides =
-            crate::navigation::all_subclasses(db, base_db::WindowScope::All, source.class)
-                .iter()
-                .any(|sub| declares_erased(db, *sub, &method_data.name, &params));
+        let overrides = crate::navigation::all_subclasses(db, window, source.class)
+            .iter()
+            .any(|sub| declares_erased(db, *sub, &method_data.name, &params));
         if overrides {
             return Err(fail(overriding));
         }
     }
     // Recursive calls keep this from being a plain move.
     let def = Definition::Method(method);
-    let refs = ide_db::search::find_references(db, &def);
+    let refs = ide_db::search::find_references(db, window, &def);
     if refs.iter().any(|reference| {
         reference.range.start() >= body.syntax().text_range().start()
             && reference.range.end() <= body.syntax().text_range().end()
@@ -3328,6 +3345,7 @@ fn instance_method_edit(
     }
     check_refs_can_access_target(
         db,
+        window,
         &def,
         target_class,
         Some((source.file.file_id(db), decl.syntax().text_range())),
@@ -3553,7 +3571,7 @@ fn instance_method_edit(
         let clash = visible_method_params(db, target_platform, target_class, &method_data.name)
             .iter()
             .any(|seen| same_erased_params(db, platform, seen, &params))
-            || crate::navigation::all_subclasses(db, base_db::WindowScope::All, target_class)
+            || crate::navigation::all_subclasses(db, window, target_class)
                 .iter()
                 .any(|sub| declares_erased(db, *sub, &method_data.name, &params));
         if clash {
@@ -4211,6 +4229,7 @@ fn paren_inner(list: &SyntaxNode) -> Option<TextRange> {
 
 pub(crate) fn move_edit(
     db: &dyn Db,
+    window: WindowScope,
     position: FilePosition,
     choice: &MoveChoice,
     expected_kind: MoveKind,
@@ -4250,7 +4269,7 @@ pub(crate) fn move_edit(
                     target_type: String::new(),
                     is_field: choice.kind == "field",
                 };
-                instance_method_edit(db, &movable, &destination)
+                instance_method_edit(db, window, &movable, &destination)
             }
             _ => Err(fail(base_db::trs!(
                 "实例方法只能移到字段或形参",
@@ -4259,17 +4278,19 @@ pub(crate) fn move_edit(
         };
     }
     match choice.kind.as_str() {
-        "package" => package_edit(db, &movable, &choice.id),
-        "newFile" => type_to_new_file_edit(db, &movable, &choice.name),
+        "package" => package_edit(db, window, &movable, &choice.id),
+        "newFile" => type_to_new_file_edit(db, window, &movable, &choice.name),
         "class" => match &movable {
             Movable::Type(_) => type_to_class_edit(
                 db,
+                window,
                 crate::platform_at(db, position.file_id),
                 &movable,
                 &choice.id,
             ),
             Movable::StaticMethod { .. } | Movable::StaticField { .. } => static_member_edit(
                 db,
+                window,
                 crate::platform_at(db, position.file_id),
                 &movable,
                 &choice.id,

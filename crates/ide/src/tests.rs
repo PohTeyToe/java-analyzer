@@ -28,8 +28,13 @@ fn position_at(fx: &Fixture, needle: &str) -> FilePosition {
 
 /// 引用所在行的文本（去掉缩进）。
 fn reference_lines(fx: &Fixture, needle: &str, include_declaration: bool) -> Vec<String> {
-    let refs =
-        references::find_all_refs(&fx.db, position_at(fx, needle), include_declaration).unwrap();
+    let refs = references::find_all_refs(
+        &fx.db,
+        crate::WindowScope::All,
+        position_at(fx, needle),
+        include_declaration,
+    )
+    .unwrap();
     let file = fx.file();
     let text: &str = file.source.text(&fx.db);
     refs.iter()
@@ -372,7 +377,8 @@ class User {
 }
 "#,
     );
-    let refs = references::find_all_refs(&fx.db, position(&fx), true).unwrap();
+    let refs =
+        references::find_all_refs(&fx.db, crate::WindowScope::All, position(&fx), true).unwrap();
     assert_eq!(refs.len(), 3, "声明 + 两处引用: {refs:?}");
     assert_eq!(refs.iter().filter(|r| r.is_declaration).count(), 1);
     assert_eq!(refs.iter().filter(|r| r.is_write).count(), 1);
@@ -396,13 +402,13 @@ class Counter {
     let file = fx.file().source;
     let text = file.text(&fx.db);
     let (_, def) = navigation::definition_at(&fx.db, file, pos.offset).unwrap();
-    let refs = ide_db::search::find_references(&fx.db, &def);
+    let refs = ide_db::search::find_references(&fx.db, crate::WindowScope::All, &def);
     let raw: Vec<_> = refs.iter().map(|r| &text[r.range]).collect();
     assert_eq!(raw, [r"\u0076alue", r"\u0076\u0061lue"]);
     assert!(ide_db::search::has_reference_in_file(
         &fx.db, file, &def, "value"
     ));
-    let all = references::find_all_refs(&fx.db, pos, false).unwrap();
+    let all = references::find_all_refs(&fx.db, crate::WindowScope::All, pos, false).unwrap();
     assert_eq!(all.len(), 2, "{all:?}");
 }
 
@@ -425,7 +431,7 @@ class Counter {
     let file = fx.file().source;
     let text = file.text(&fx.db);
     let (_, def) = navigation::definition_at(&fx.db, file, pos.offset).unwrap();
-    let refs = ide_db::search::find_references(&fx.db, &def);
+    let refs = ide_db::search::find_references(&fx.db, crate::WindowScope::All, &def);
     let raw: Vec<_> = refs.iter().map(|r| &text[r.range]).collect();
     assert_eq!(
         raw,
@@ -446,12 +452,12 @@ class Counter {
 "#,
     );
     let pos = position(&fx);
-    let refs = references::find_all_refs(&fx.db, pos, false).unwrap();
+    let refs = references::find_all_refs(&fx.db, crate::WindowScope::All, pos, false).unwrap();
     assert_eq!(refs.len(), 3, "{refs:?}");
     let file = fx.file().source;
     let text = file.text(&fx.db);
     let (_, def) = navigation::definition_at(&fx.db, file, pos.offset).unwrap();
-    let code = ide_db::search::find_references(&fx.db, &def);
+    let code = ide_db::search::find_references(&fx.db, crate::WindowScope::All, &def);
     assert_eq!(code.len(), 1);
     assert_eq!(
         code[0].range.start(),
@@ -476,7 +482,8 @@ class Foo {
 }
 "#,
     );
-    let refs = references::find_all_refs(&fx.db, position(&fx), false).unwrap();
+    let refs =
+        references::find_all_refs(&fx.db, crate::WindowScope::All, position(&fx), false).unwrap();
     assert_eq!(
         classified(&fx, &refs),
         vec![
@@ -504,7 +511,8 @@ class Main {
 }
 "#,
     );
-    let refs = references::find_all_refs(&fx.db, position(&fx), false).unwrap();
+    let refs =
+        references::find_all_refs(&fx.db, crate::WindowScope::All, position(&fx), false).unwrap();
     assert_eq!(
         classified(&fx, &refs),
         vec![
@@ -1812,7 +1820,8 @@ fn assist_add_package_declaration_after_a_byte_order_mark() {
 #[test]
 fn rename_local_variable() {
     let fx = fixture("class Main {\n    int f() {\n        int co$0unt = 1;\n        count++;\n        return count;\n    }\n}\n");
-    let change = crate::rename::rename(&fx.db, position(&fx), "total").unwrap();
+    let change =
+        crate::rename::rename(&fx.db, crate::WindowScope::All, position(&fx), "total").unwrap();
     let text = &apply_change(&fx, &change)[0].1;
     assert_eq!(text, "class Main {\n    int f() {\n        int total = 1;\n        total++;\n        return total;\n    }\n}\n");
 }
@@ -1836,7 +1845,8 @@ package app;
 class Sub extends base.Base { int f(int n) { return count + n; } int g() { return count; } }
 "#,
     );
-    let change = crate::rename::rename(&fx.db, position(&fx), "n").unwrap();
+    let change =
+        crate::rename::rename(&fx.db, crate::WindowScope::All, position(&fx), "n").unwrap();
     let files = apply_change(&fx, &change);
     assert!(
         files[0].1.contains("import static base.Base.n;"),
@@ -1860,8 +1870,8 @@ class Mid extends Base { int n; }
 class Sub extends Mid { int f() { return count + n; } }
 "#,
     );
-    assert!(crate::rename::rename(&fx.db, position(&fx), "n").is_err());
-    assert!(crate::rename::rename(&fx.db, position(&fx), "m").is_ok());
+    assert!(crate::rename::rename(&fx.db, crate::WindowScope::All, position(&fx), "n").is_err());
+    assert!(crate::rename::rename(&fx.db, crate::WindowScope::All, position(&fx), "m").is_ok());
 }
 
 #[test]
@@ -1876,7 +1886,8 @@ class Circle implements Shape { public double area() { return 1; } }
 class Main { double f(Shape s, Circle c) { return s.area() + c.area(); } }
 "#,
     );
-    let change = crate::rename::rename(&fx.db, position(&fx), "size").unwrap();
+    let change =
+        crate::rename::rename(&fx.db, crate::WindowScope::All, position(&fx), "size").unwrap();
     let files = apply_change(&fx, &change);
     assert_eq!(files.len(), 3);
     assert!(
@@ -1911,7 +1922,8 @@ fn rename_record_component_renames_canonical_constructor_params() {
     for (point, ctor) in cases {
         let src = format!("//- /Point.java\n{point}{main}");
         let fx = fixture(&src);
-        let change = crate::rename::rename(&fx.db, position(&fx), "px").unwrap();
+        let change =
+            crate::rename::rename(&fx.db, crate::WindowScope::All, position(&fx), "px").unwrap();
         let files = apply_change(&fx, &change);
         assert_eq!(files.len(), 2, "{src}");
         assert_eq!(files[0].1, main_renamed, "{src}");
@@ -1940,7 +1952,7 @@ fn rename_record_component_rejects_conflict_in_canonical_constructor() {
     ] {
         let fx = fixture(&src);
         assert!(
-            crate::rename::rename(&fx.db, position(&fx), "px").is_err(),
+            crate::rename::rename(&fx.db, crate::WindowScope::All, position(&fx), "px").is_err(),
             "{src}"
         );
     }
@@ -1952,12 +1964,13 @@ fn rename_record_component_rejects_conflict_in_canonical_constructor() {
 #[test]
 fn rename_record_component_rejects_incompatible_accessor() {
     let fx = fixture("record Point(int $0x) {\n    String y() { return \"\"; }\n}\n");
-    let err = crate::rename::rename(&fx.db, position(&fx), "y")
+    let err = crate::rename::rename(&fx.db, crate::WindowScope::All, position(&fx), "y")
         .expect_err("conflict with an existing accessor");
     assert!(err.contains("y"), "{err}");
 
     let fx = fixture("record Point(int $0x) {\n    int y() { return 1; }\n}\n");
-    let change = crate::rename::rename(&fx.db, position(&fx), "y").unwrap();
+    let change =
+        crate::rename::rename(&fx.db, crate::WindowScope::All, position(&fx), "y").unwrap();
     let text = &apply_change(&fx, &change)[0].1;
     assert!(text.contains("record Point(int y)"), "{text}");
 }
@@ -1967,12 +1980,13 @@ fn rename_record_component_rejects_incompatible_accessor() {
 #[test]
 fn rename_type_param_rejects_duplicate_in_the_same_list() {
     let fx = fixture("class C<T, $0U> { U field; }\n");
-    let err =
-        crate::rename::rename(&fx.db, position(&fx), "T").expect_err("duplicate type parameter");
+    let err = crate::rename::rename(&fx.db, crate::WindowScope::All, position(&fx), "T")
+        .expect_err("duplicate type parameter");
     assert!(err.contains("T"), "{err}");
 
     let fx = fixture("class C<T, $0U> { U field; }\n");
-    let change = crate::rename::rename(&fx.db, position(&fx), "V").unwrap();
+    let change =
+        crate::rename::rename(&fx.db, crate::WindowScope::All, position(&fx), "V").unwrap();
     let text = &apply_change(&fx, &change)[0].1;
     assert!(text.contains("class C<T, V>"), "{text}");
     assert!(text.contains("V field;"), "{text}");
@@ -1982,8 +1996,8 @@ fn rename_type_param_rejects_duplicate_in_the_same_list() {
 #[test]
 fn rename_method_type_param_rejects_duplicate_in_the_same_list() {
     let fx = fixture("class C {\n    <T, $0U> void f(U u) { System.out.println(u); }\n}\n");
-    let err =
-        crate::rename::rename(&fx.db, position(&fx), "T").expect_err("duplicate type parameter");
+    let err = crate::rename::rename(&fx.db, crate::WindowScope::All, position(&fx), "T")
+        .expect_err("duplicate type parameter");
     assert!(err.contains("T"), "{err}");
 }
 
@@ -1996,7 +2010,8 @@ fn rename_record_component_with_nested_class_shadowing() {
     let anonymous = "interface Op { int apply(int v); }\nrecord Point(int $0x) {\n    Point { Op op = new Op() { public int apply(int px) { return px; } }; if (op.apply(1) < x) throw new IllegalArgumentException(); }\n}\n";
     for src in [local_class, anonymous] {
         let fx = fixture(src);
-        let change = crate::rename::rename(&fx.db, position(&fx), "px").unwrap();
+        let change =
+            crate::rename::rename(&fx.db, crate::WindowScope::All, position(&fx), "px").unwrap();
         let text = &apply_change(&fx, &change)[0].1;
         assert!(
             text.contains("record Point(int px)")
@@ -2013,7 +2028,7 @@ fn rename_record_component_with_nested_class_shadowing() {
     for src in [capture, lambda, outer_used] {
         let fx = fixture(src);
         assert!(
-            crate::rename::rename(&fx.db, position(&fx), "px").is_err(),
+            crate::rename::rename(&fx.db, crate::WindowScope::All, position(&fx), "px").is_err(),
             "{src}"
         );
     }
@@ -2034,7 +2049,7 @@ fn rename_keeps_bindings_across_nested_classes() {
     for src in refused {
         let fx = fixture(&format!("{op}{src}"));
         assert!(
-            crate::rename::rename(&fx.db, position(&fx), "px").is_err(),
+            crate::rename::rename(&fx.db, crate::WindowScope::All, position(&fx), "px").is_err(),
             "{src}"
         );
     }
@@ -2049,7 +2064,7 @@ fn rename_keeps_bindings_across_nested_classes() {
     ];
     for (src, expected) in own_field {
         let fx = fixture(&format!("{op}interface Fn {{ int apply(int v); }}\n{src}"));
-        let change = crate::rename::rename(&fx.db, position(&fx), "px")
+        let change = crate::rename::rename(&fx.db, crate::WindowScope::All, position(&fx), "px")
             .unwrap_or_else(|err| panic!("{err}\n{src}"));
         let text = &apply_change(&fx, &change)[0].1;
         assert!(
@@ -2059,7 +2074,7 @@ fn rename_keeps_bindings_across_nested_classes() {
     }
     for (src, expected) in allowed {
         let fx = fixture(&format!("{op}{src}"));
-        let change = crate::rename::rename(&fx.db, position(&fx), "px")
+        let change = crate::rename::rename(&fx.db, crate::WindowScope::All, position(&fx), "px")
             .unwrap_or_else(|err| panic!("{err}\n{src}"));
         let text = &apply_change(&fx, &change)[0].1;
         assert!(
@@ -2091,7 +2106,8 @@ class Main {
 }
 "#,
     );
-    let change = crate::rename::rename(&fx.db, position(&fx), "mm").unwrap();
+    let change =
+        crate::rename::rename(&fx.db, crate::WindowScope::All, position(&fx), "mm").unwrap();
     let files = apply_change(&fx, &change);
     assert_eq!(files.len(), 5, "{files:?}");
     assert!(
@@ -2119,7 +2135,8 @@ class X implements I<String> {
 class Main { String f(I<String> i, X x) { return i.m("x") + x.m(1) + x.mm(1); } }
 "#;
     let fx = fixture(src);
-    let change = crate::rename::rename(&fx.db, position(&fx), "mm").unwrap();
+    let change =
+        crate::rename::rename(&fx.db, crate::WindowScope::All, position(&fx), "mm").unwrap();
     let files = apply_change(&fx, &change);
     assert_eq!(
         files,
@@ -2152,7 +2169,7 @@ class X implements I { public String m$0(int a) { return "x"; } }
 class Y implements I { public String m(int a) { return "y"; } public String mm(int a) { return "o"; } }
 "#,
     );
-    assert!(crate::rename::rename(&fx.db, position(&fx), "mm").is_err());
+    assert!(crate::rename::rename(&fx.db, crate::WindowScope::All, position(&fx), "mm").is_err());
 }
 
 #[test]
@@ -2172,7 +2189,7 @@ fn rename_rejects_new_inherited_method_relationships() {
     ] {
         let fx = fixture(src);
         assert!(
-            crate::rename::rename(&fx.db, position(&fx), "target").is_err(),
+            crate::rename::rename(&fx.db, crate::WindowScope::All, position(&fx), "target").is_err(),
             "{src}"
         );
     }
@@ -2195,7 +2212,7 @@ class B extends a.A { void old$0(int n) {} }
     ] {
         let fx = fixture(src);
         assert!(
-            crate::rename::rename(&fx.db, position(&fx), "target").is_ok(),
+            crate::rename::rename(&fx.db, crate::WindowScope::All, position(&fx), "target").is_ok(),
             "{src}"
         );
     }
@@ -2218,7 +2235,8 @@ class Y implements I {
 }
 "#,
     );
-    let change = crate::rename::rename(&fx.db, position(&fx), "mm").unwrap();
+    let change =
+        crate::rename::rename(&fx.db, crate::WindowScope::All, position(&fx), "mm").unwrap();
     let changed = apply_change(&fx, &change);
     let y = &changed
         .iter()
@@ -2239,7 +2257,8 @@ interface I { <T extends Number> String m(T n); }
 class X implements I { public <T extends Number> String m$0(T n) { return "x"; } }
 "#,
     );
-    let change = crate::rename::rename(&fx.db, position(&fx), "mm").unwrap();
+    let change =
+        crate::rename::rename(&fx.db, crate::WindowScope::All, position(&fx), "mm").unwrap();
     let changed = apply_change(&fx, &change);
     assert!(
         changed.iter().all(|(_, text)| text.contains(" mm(T n)")),
@@ -2262,7 +2281,8 @@ abstract class Y implements I { public String m(Missing a) { return "y"; } }
 "#,
     );
     // 判断不了的兄弟方法按原来的做法处理，不拒绝
-    let change = crate::rename::rename(&fx.db, position(&fx), "mm").unwrap();
+    let change =
+        crate::rename::rename(&fx.db, crate::WindowScope::All, position(&fx), "mm").unwrap();
     let changed = apply_change(&fx, &change);
     assert!(changed
         .iter()
@@ -2277,7 +2297,7 @@ abstract class Y implements I { public String m(Missing a) { return "y"; } }
         "//- /A.java\nclass A { void m$0(Missing x) {} }\n//- /B.java\nclass B extends A { void m(Missing a, int b) {} }\n",
     ] {
         let fx = fixture(src);
-        let change = crate::rename::rename(&fx.db, position(&fx), "mm")
+        let change = crate::rename::rename(&fx.db, crate::WindowScope::All, position(&fx), "mm")
             .unwrap_or_else(|err| panic!("{err}\n{src}"));
         let a = &apply_change(&fx, &change)
             .into_iter()
@@ -2299,7 +2319,7 @@ fn rename_override_does_not_refuse_undecidable_matches() {
     ];
     for src in cases {
         let fx = fixture(src);
-        let change = crate::rename::rename(&fx.db, position(&fx), "mm")
+        let change = crate::rename::rename(&fx.db, crate::WindowScope::All, position(&fx), "mm")
             .unwrap_or_else(|err| panic!("{err}\n{src}"));
         let changed = apply_change(&fx, &change);
         let text = |file: &str| {
@@ -2469,7 +2489,7 @@ class Main { String f() { return A.m(1) + B.m(1); } }
     ];
     for (what, src, expected) in cases {
         let fx = fixture(src);
-        let change = crate::rename::rename(&fx.db, position(&fx), "mm")
+        let change = crate::rename::rename(&fx.db, crate::WindowScope::All, position(&fx), "mm")
             .unwrap_or_else(|err| panic!("{what}: {err}"));
         let changed = apply_change(&fx, &change);
         let all: String = fx
@@ -2500,7 +2520,8 @@ public class Poi$0nt {
 }
 "#,
     );
-    let change = crate::rename::rename(&fx.db, position(&fx), "Vec2").unwrap();
+    let change =
+        crate::rename::rename(&fx.db, crate::WindowScope::All, position(&fx), "Vec2").unwrap();
     let text = &apply_change(&fx, &change)[0].1;
     assert!(!text.contains("Point"), "{text}");
     assert!(
@@ -2524,7 +2545,8 @@ fn rename_rejects_overload_capture_and_ambiguity() {
     ] {
         let fx = fixture(src);
         assert!(
-            crate::rename::rename(&fx.db, position(&fx), "target").is_err(),
+            crate::rename::rename(&fx.db, crate::WindowScope::All, position(&fx), "target")
+                .is_err(),
             "{src}"
         );
     }
@@ -2539,7 +2561,7 @@ fn rename_keeps_overloads_with_unchanged_call_resolution() {
     ] {
         let fx = fixture(src);
         assert!(
-            crate::rename::rename(&fx.db, position(&fx), "target").is_ok(),
+            crate::rename::rename(&fx.db, crate::WindowScope::All, position(&fx), "target").is_ok(),
             "{src}"
         );
     }
@@ -2550,15 +2572,17 @@ fn rename_rejects_conflicts_and_bad_names() {
     let fx = fixture(
         "class Main {\n    void f() {\n        int a$0 = 1;\n        int b = 2;\n    }\n}\n",
     );
-    assert!(crate::rename::rename(&fx.db, position(&fx), "b").is_err());
-    assert!(crate::rename::rename(&fx.db, position(&fx), "class").is_err());
-    assert!(crate::rename::rename(&fx.db, position(&fx), "1x").is_err());
-    assert!(crate::rename::rename(&fx.db, position(&fx), "c").is_ok());
+    assert!(crate::rename::rename(&fx.db, crate::WindowScope::All, position(&fx), "b").is_err());
+    assert!(
+        crate::rename::rename(&fx.db, crate::WindowScope::All, position(&fx), "class").is_err()
+    );
+    assert!(crate::rename::rename(&fx.db, crate::WindowScope::All, position(&fx), "1x").is_err());
+    assert!(crate::rename::rename(&fx.db, crate::WindowScope::All, position(&fx), "c").is_ok());
 
     // 标准库（这里是 minicore）里的符号不在 fixture 的可改范围内，但它是源码，
     // 所以换成覆写关系来验证"不能改库里的方法"的那条路径不会误伤普通方法
     let fx = fixture("class Main { String na$0me() { return \"\"; } }");
-    assert!(crate::rename::rename(&fx.db, position(&fx), "title").is_ok());
+    assert!(crate::rename::rename(&fx.db, crate::WindowScope::All, position(&fx), "title").is_ok());
 }
 
 #[test]
@@ -5375,7 +5399,12 @@ class Main { String f() { return Strings.pad(""); } }
 "#,
     );
     let moved = fx.file_by_path("/app/util/Strings.java");
-    let change = crate::move_class::move_to_package(&fx.db, moved.file_id, "app.text");
+    let change = crate::move_class::move_to_package(
+        &fx.db,
+        crate::WindowScope::All,
+        moved.file_id,
+        "app.text",
+    );
     let files = apply_change(&fx, &change);
     let text_of = |path: &str| {
         &files
@@ -5399,7 +5428,13 @@ class Main { String f() { return Strings.pad(""); } }
     );
 
     // 包没变就没有修改
-    assert!(crate::move_class::move_to_package(&fx.db, moved.file_id, "app.util").is_empty());
+    assert!(crate::move_class::move_to_package(
+        &fx.db,
+        crate::WindowScope::All,
+        moved.file_id,
+        "app.util"
+    )
+    .is_empty());
 }
 
 #[test]
@@ -5444,7 +5479,7 @@ class Main { String f() { return Strings.pad("") + Helper.trim(""); } }
             "app.text".to_owned(),
         ),
     ];
-    let change = crate::move_class::move_files(&fx.db, &moves);
+    let change = crate::move_class::move_files(&fx.db, crate::WindowScope::All, &moves);
     let files = apply_change(&fx, &change);
     let text_of = |path: &str| {
         &files
@@ -6840,7 +6875,8 @@ public class Bar {{
     for cursor_in_foo in [true, false] {
         let fx = fixture(&files(cursor_in_foo));
         let foo = fx.file_by_path("/demo/Foo.java").file_id;
-        let refs = references::find_all_refs(&fx.db, position(&fx), true).unwrap();
+        let refs = references::find_all_refs(&fx.db, crate::WindowScope::All, position(&fx), true)
+            .unwrap();
         let text = |file_id, range: TextRange| {
             let source = base_db::source_file(&fx.db, file_id).unwrap();
             source.text(&fx.db)[usize::from(range.start())..usize::from(range.end())].to_owned()
@@ -6885,7 +6921,8 @@ public class Bar {
 }
 "#,
     );
-    let refs = references::find_all_refs(&fx.db, position(&fx), false).unwrap();
+    let refs =
+        references::find_all_refs(&fx.db, crate::WindowScope::All, position(&fx), false).unwrap();
     assert_eq!(
         classified(&fx, &refs),
         vec![
@@ -6920,7 +6957,8 @@ public class Bar {
 }
 "#,
     );
-    let refs = references::find_all_refs(&fx.db, position(&fx), false).unwrap();
+    let refs =
+        references::find_all_refs(&fx.db, crate::WindowScope::All, position(&fx), false).unwrap();
     assert_eq!(
         classified(&fx, &refs),
         vec![
@@ -6953,7 +6991,8 @@ public class Bar {
 }
 "#,
     );
-    let refs = references::find_all_refs(&fx.db, position(&fx), false).unwrap();
+    let refs =
+        references::find_all_refs(&fx.db, crate::WindowScope::All, position(&fx), false).unwrap();
     assert_eq!(
         classified(&fx, &refs),
         vec![(
@@ -6975,7 +7014,8 @@ class Main {
 }
 "#,
     );
-    let refs = references::find_all_refs(&fx.db, position(&fx), false).unwrap();
+    let refs =
+        references::find_all_refs(&fx.db, crate::WindowScope::All, position(&fx), false).unwrap();
     assert_eq!(
         classified(&fx, &refs),
         vec![("x".to_owned(), AccessKind::Read, UsageKind::Getter)]
@@ -7053,8 +7093,13 @@ class Main { Strings value; }
 "#,
     );
     let moved = fx.file_by_path("/app/util/Strings.java");
-    let change = crate::move_class::move_to_package_checked(&fx.db, moved.file_id, "app.text")
-        .expect("move should be allowed");
+    let change = crate::move_class::move_to_package_checked(
+        &fx.db,
+        crate::WindowScope::All,
+        moved.file_id,
+        "app.text",
+    )
+    .expect("move should be allowed");
     let files = apply_change(&fx, &change);
     let main = files
         .iter()
@@ -7096,8 +7141,8 @@ class Main { Strings a; Helper b; }
             "app.text".to_owned(),
         ),
     ];
-    let change =
-        crate::move_class::move_files_checked(&fx.db, &moves).expect("move should be allowed");
+    let change = crate::move_class::move_files_checked(&fx.db, crate::WindowScope::All, &moves)
+        .expect("move should be allowed");
     let main = apply_change(&fx, &change)
         .into_iter()
         .find(|(path, _)| path == "/c/Main.java")
@@ -7124,8 +7169,10 @@ class Main { app.Dog dog; }
         fx.file_by_path("/app/Dog.java").file_id,
         "app.text".to_owned(),
     )];
-    assert!(crate::move_class::move_files_checked(&fx.db, &moves).is_err());
-    let change = crate::move_class::move_files(&fx.db, &moves);
+    assert!(
+        crate::move_class::move_files_checked(&fx.db, crate::WindowScope::All, &moves).is_err()
+    );
+    let change = crate::move_class::move_files(&fx.db, crate::WindowScope::All, &moves);
     let files = apply_change(&fx, &change);
     let dog = files
         .iter()
@@ -7152,7 +7199,8 @@ class Main { app.Dog dog; }
         fx.file_by_path("/app/Dog.java").file_id,
         "app.text".to_owned(),
     )];
-    let error = crate::move_class::move_files_checked(&fx.db, &moves).unwrap_err();
+    let error =
+        crate::move_class::move_files_checked(&fx.db, crate::WindowScope::All, &moves).unwrap_err();
     assert!(
         error
             .iter()
@@ -7178,7 +7226,8 @@ class Main { Dog dog; }
         fx.file_by_path("/app/Dog.java").file_id,
         "app.text".to_owned(),
     )];
-    let error = crate::move_class::move_files_checked(&fx.db, &moves).unwrap_err();
+    let error =
+        crate::move_class::move_files_checked(&fx.db, crate::WindowScope::All, &moves).unwrap_err();
     assert!(
         error
             .iter()
@@ -7206,7 +7255,8 @@ class Main { Outer.Inner inner; }
         fx.file_by_path("/app/Outer.java").file_id,
         "app.text".to_owned(),
     )];
-    let error = crate::move_class::move_files_checked(&fx.db, &moves).unwrap_err();
+    let error =
+        crate::move_class::move_files_checked(&fx.db, crate::WindowScope::All, &moves).unwrap_err();
     assert!(
         error
             .iter()
@@ -7233,7 +7283,8 @@ class Main { Object value = app.Dog.create(); }
         fx.file_by_path("/app/Dog.java").file_id,
         "app.text".to_owned(),
     )];
-    let error = crate::move_class::move_files_checked(&fx.db, &moves).unwrap_err();
+    let error =
+        crate::move_class::move_files_checked(&fx.db, crate::WindowScope::All, &moves).unwrap_err();
     assert!(
         error
             .iter()
@@ -7258,7 +7309,8 @@ public class Dog {
         fx.file_by_path("/app/Dog.java").file_id,
         "app.text".to_owned(),
     )];
-    let error = crate::move_class::move_files_checked(&fx.db, &moves).unwrap_err();
+    let error =
+        crate::move_class::move_files_checked(&fx.db, crate::WindowScope::All, &moves).unwrap_err();
     assert!(
         error
             .iter()
@@ -8414,7 +8466,8 @@ fn rename_member_type_that_a_static_import_cannot_access() {
         .collect();
     assert!(codes.contains(&"inaccessible-member"), "{codes:?}");
 
-    let change = crate::rename::rename(&fx.db, position(&fx), "Row").unwrap();
+    let change =
+        crate::rename::rename(&fx.db, crate::WindowScope::All, position(&fx), "Row").unwrap();
     assert_eq!(
         apply_change(&fx, &change)[0].1,
         "package app;\nimport static lib.Widget.Row;\n\

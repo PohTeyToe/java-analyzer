@@ -96,6 +96,7 @@ fn named_choice(kind: &str, id: &str, name: &str) -> crate::MoveChoice {
 fn instance_move(fx: &test_fixture::Fixture, needle: &str, kind: &str, id: &str) -> Applied {
     let (change, warnings) = crate::move_refactoring::move_edit(
         &fx.db,
+        crate::WindowScope::All,
         at(fx, needle),
         &choice(kind, id),
         crate::MoveKind::InstanceMethod,
@@ -113,6 +114,7 @@ fn instance_move_error(
 ) -> Vec<String> {
     crate::move_refactoring::move_edit(
         &fx.db,
+        crate::WindowScope::All,
         at(fx, needle),
         &choice(kind, id),
         crate::MoveKind::InstanceMethod,
@@ -149,6 +151,7 @@ class Main {
     assert!(info.destinations.is_empty(), "{info:?}");
     let (change, warnings) = crate::move_refactoring::move_edit(
         &fx.db,
+        crate::WindowScope::All,
         position,
         &choice("class", "b.Target"),
         crate::MoveKind::StaticMember,
@@ -196,6 +199,7 @@ class Target {
     );
     let (change, _) = crate::move_refactoring::move_edit(
         &fx.db,
+        crate::WindowScope::All,
         position,
         &choice("class", "Target"),
         crate::MoveKind::Type,
@@ -225,6 +229,7 @@ class Outer {
     let position = at(&fx, "class Inner");
     let (change, _) = crate::move_refactoring::move_edit(
         &fx.db,
+        crate::WindowScope::All,
         position,
         &named_choice("newFile", "newFile", "Inner"),
         crate::MoveKind::Type,
@@ -266,6 +271,7 @@ class Main {
     assert!(info.destinations.is_empty(), "{info:?}");
     let (change, _) = crate::move_refactoring::move_edit(
         &fx.db,
+        crate::WindowScope::All,
         position,
         &choice("package", "app.text"),
         crate::MoveKind::Type,
@@ -307,7 +313,8 @@ fn imports_replace_the_package_declaration_on_a_move_to_the_default_package() {
     ] {
         let fx = fixture(&format!("{others}//- /app/Cat.java\n{source}"));
         let cat = fx.file_by_path("/app/Cat.java").file_id;
-        let change = crate::move_class::move_files(&fx.db, &[(cat, String::new())]);
+        let change =
+            crate::move_class::move_files(&fx.db, crate::WindowScope::All, &[(cat, String::new())]);
         let mut edits = change.edits[0].1.clone();
         edits.sort_by_key(|edit| (edit.range.start(), edit.range.end()));
         assert!(
@@ -336,6 +343,7 @@ class Target {
     let position = at(&fx, "class Inner");
     let (change, _) = crate::move_refactoring::move_edit(
         &fx.db,
+        crate::WindowScope::All,
         position,
         &choice("class", "Target"),
         crate::MoveKind::Type,
@@ -361,6 +369,7 @@ class Target {
     let position = at(&fx, "class Inner");
     let (change, _) = crate::move_refactoring::move_edit(
         &fx.db,
+        crate::WindowScope::All,
         position,
         &choice("class", "Target"),
         crate::MoveKind::Type,
@@ -390,6 +399,7 @@ public class Target {
     let position = at_in(&fx, "/app/Dog.java", "class Dog");
     let (change, _) = crate::move_refactoring::move_edit(
         &fx.db,
+        crate::WindowScope::All,
         position,
         &choice("class", "app.Target"),
         crate::MoveKind::Type,
@@ -420,6 +430,7 @@ class Target {
     let position = at(&fx, "class Inner");
     let (change, _) = crate::move_refactoring::move_edit(
         &fx.db,
+        crate::WindowScope::All,
         position,
         &choice("class", "Target"),
         crate::MoveKind::Type,
@@ -457,6 +468,7 @@ class Main {
     let position = at(&fx, "class Inner");
     let (change, _) = crate::move_refactoring::move_edit(
         &fx.db,
+        crate::WindowScope::All,
         position,
         &choice("class", "b.Target"),
         crate::MoveKind::Type,
@@ -491,6 +503,7 @@ public class Target {
     let position = at(&fx, "util()");
     let (change, _) = crate::move_refactoring::move_edit(
         &fx.db,
+        crate::WindowScope::All,
         position,
         &choice("class", "c.Target"),
         crate::MoveKind::StaticMember,
@@ -537,6 +550,7 @@ class Outer {
     };
     let error = crate::move_refactoring::move_edit(
         &fx.db,
+        crate::WindowScope::All,
         position,
         &named_choice("newFile", "newFile", "Inner"),
         crate::MoveKind::Type,
@@ -568,6 +582,7 @@ class Main {
     let position = at(&fx, "class Dog");
     let error = crate::move_refactoring::move_edit(
         &fx.db,
+        crate::WindowScope::All,
         position,
         &choice("package", "app.text"),
         crate::MoveKind::Type,
@@ -600,6 +615,7 @@ class Main {
     let position = at(&fx, "class Dog");
     let (change, _) = crate::move_refactoring::move_edit(
         &fx.db,
+        crate::WindowScope::All,
         position,
         &choice("package", "app.text"),
         crate::MoveKind::Type,
@@ -628,6 +644,7 @@ class Main {
     let position = at(&fx, "class Dog");
     let error = crate::move_refactoring::move_edit(
         &fx.db,
+        crate::WindowScope::All,
         position,
         &choice("package", "app.text"),
         crate::MoveKind::Type,
@@ -655,7 +672,7 @@ fn package_move_rejects_access_to_members_left_in_old_package() {
         ("public class Subject { java.util.function.Supplier<Helper> run() { return Helper::new; } }", "public class Helper { Helper() {} }"),
     ] {
         let fx = fixture(&format!("//- /a/Subject.java\npackage a;\n{subject}\n//- /a/Helper.java\npackage a;\n{helper}\n//- /b/Anchor.java\npackage b; public class Anchor {{}}\n"));
-        let err = crate::move_refactoring::move_edit(&fx.db, at(&fx, "class Subject"), &choice("package", "b"), crate::MoveKind::Type);
+        let err = crate::move_refactoring::move_edit(&fx.db, crate::WindowScope::All, at(&fx, "class Subject"), &choice("package", "b"), crate::MoveKind::Type);
         assert!(err.is_err(), "unsafe outgoing access: {subject}");
     }
 }
@@ -737,6 +754,7 @@ fn package_move_rejects_incoming_package_access_without_blocking_public_members(
         };
         let res = crate::move_refactoring::move_edit(
             &fx.db,
+            crate::WindowScope::All,
             at(&fx, needle),
             &choice("package", "b"),
             crate::MoveKind::Type,
@@ -773,6 +791,7 @@ fn package_move_preserves_explicit_public_constructor_and_interface_class_access
         };
         let res = crate::move_refactoring::move_edit(
             &fx.db,
+            crate::WindowScope::All,
             at(&fx, needle),
             &choice("package", "b"),
             crate::MoveKind::Type,
@@ -804,6 +823,7 @@ public class Anchor {}
     );
     let res = crate::move_refactoring::move_edit(
         &fx.db,
+        crate::WindowScope::All,
         at(&fx, "class Subject"),
         &choice("package", "b"),
         crate::MoveKind::Type,
@@ -833,6 +853,7 @@ public class Anchor {}
     let helper = fx.file_by_path("/a/Helper.java").file_id;
     assert!(crate::move_class::move_files_checked(
         &fx.db,
+        crate::WindowScope::All,
         &[(subject, "b".into()), (helper, "b".into())]
     )
     .is_ok());
@@ -859,6 +880,7 @@ public class Target {
     let position = at(&fx, "util(List<String>");
     let error = crate::move_refactoring::move_edit(
         &fx.db,
+        crate::WindowScope::All,
         position,
         &choice("class", "b.Target"),
         crate::MoveKind::StaticMember,
@@ -888,6 +910,7 @@ class Outer {
     let position = at(&fx, "class Inner");
     let error = crate::move_refactoring::move_edit(
         &fx.db,
+        crate::WindowScope::All,
         position,
         &named_choice("newFile", "newFile", "Inner"),
         crate::MoveKind::Type,
@@ -924,6 +947,7 @@ class Main {
     let position = at(&fx, "util()");
     let error = crate::move_refactoring::move_edit(
         &fx.db,
+        crate::WindowScope::All,
         position,
         &choice("class", "b.Target"),
         crate::MoveKind::StaticMember,
@@ -955,6 +979,7 @@ class Target {
     let position = at(&fx, " s() {");
     let (change, _) = crate::move_refactoring::move_edit(
         &fx.db,
+        crate::WindowScope::All,
         position,
         &choice("class", "Target"),
         crate::MoveKind::StaticMember,
@@ -981,6 +1006,7 @@ class Outer {
     let position = at(&fx, "class Inner");
     let error = crate::move_refactoring::move_edit(
         &fx.db,
+        crate::WindowScope::All,
         position,
         &choice("newFile", "newFile"),
         crate::MoveKind::StaticMember,
@@ -1007,6 +1033,7 @@ class Outer {
     let position = at(&fx, "class Inner");
     let error = crate::move_refactoring::move_edit(
         &fx.db,
+        crate::WindowScope::All,
         position,
         &named_choice("newFile", "newFile", "bad-name"),
         crate::MoveKind::Type,
@@ -1039,6 +1066,7 @@ class Outer {
     let position = at_in(&fx, "/app/Outer.java", "class Inner");
     let error = crate::move_refactoring::move_edit(
         &fx.db,
+        crate::WindowScope::All,
         position,
         &named_choice("newFile", "newFile", "Inner"),
         crate::MoveKind::Type,
@@ -1068,6 +1096,7 @@ class Outer {
     let position = at(&fx, "class Inner");
     let (change, _) = crate::move_refactoring::move_edit(
         &fx.db,
+        crate::WindowScope::All,
         position,
         &named_choice("newFile", "newFile", "Renamed"),
         crate::MoveKind::Type,
@@ -1096,6 +1125,7 @@ class Outer {
     let position = at_in(&fx, "/app/Outer.java", "class Inner");
     let error = crate::move_refactoring::move_edit(
         &fx.db,
+        crate::WindowScope::All,
         position,
         &named_choice("newFile", "newFile", "Renamed"),
         crate::MoveKind::Type,
@@ -1130,6 +1160,7 @@ public class Host {
     let position = at_in(&fx, "/app/Outer.java", "class Inner");
     let (change, _) = crate::move_refactoring::move_edit(
         &fx.db,
+        crate::WindowScope::All,
         position,
         &choice("class", "app.Host.Container"),
         crate::MoveKind::Type,
@@ -1156,6 +1187,7 @@ class Outer {
     for id in ["Outer", "Outer.Inner"] {
         let error = crate::move_refactoring::move_edit(
             &fx.db,
+            crate::WindowScope::All,
             position,
             &choice("class", id),
             crate::MoveKind::Type,
@@ -1191,6 +1223,7 @@ public class Target {
     assert!(info.destinations.is_empty(), "{info:?}");
     let (change, _) = crate::move_refactoring::move_edit(
         &fx.db,
+        crate::WindowScope::All,
         position,
         &choice("class", "app.Target"),
         crate::MoveKind::Type,
@@ -1229,6 +1262,7 @@ class User {
     let position = at_in(&fx, "/app/Outer.java", "class Inner");
     let (change, _) = crate::move_refactoring::move_edit(
         &fx.db,
+        crate::WindowScope::All,
         position,
         &named_choice("newFile", "newFile", "Inner"),
         crate::MoveKind::Type,
@@ -1272,6 +1306,7 @@ class Tree {
     let position = at_in(&fx, "/app/Tree.java", "class Node");
     let (change, _) = crate::move_refactoring::move_edit(
         &fx.db,
+        crate::WindowScope::All,
         position,
         &named_choice("newFile", "newFile", "Node"),
         crate::MoveKind::Type,
@@ -1301,6 +1336,7 @@ class Extra {
     assert!(!info.top_level, "{info:?}");
     let error = crate::move_refactoring::move_edit(
         &fx.db,
+        crate::WindowScope::All,
         extra,
         &choice("package", "other"),
         crate::MoveKind::Type,
@@ -1318,6 +1354,7 @@ class Extra {
     assert!(info.top_level, "{info:?}");
     let (change, _) = crate::move_refactoring::move_edit(
         &fx.db,
+        crate::WindowScope::All,
         dog,
         &choice("package", "other"),
         crate::MoveKind::Type,
@@ -1363,6 +1400,7 @@ public class Lib {
     assert!(
         crate::move_refactoring::move_edit(
             &fx.db,
+            crate::WindowScope::All,
             type_position,
             &named_choice("newFile", "newFile", "Lib"),
             crate::MoveKind::Type,
@@ -1379,6 +1417,7 @@ public class Lib {
     assert!(
         crate::move_refactoring::move_edit(
             &fx.db,
+            crate::WindowScope::All,
             member_position,
             &choice("class", "app.Lib"),
             crate::MoveKind::StaticMember,
@@ -1407,6 +1446,7 @@ class Outer {
     let position = at_in(&fx, "/app/Outer.java", "class Inner");
     let error = crate::move_refactoring::move_edit(
         &fx.db,
+        crate::WindowScope::All,
         position,
         &named_choice("newFile", "newFile", "Renamed"),
         crate::MoveKind::Type,
@@ -1445,6 +1485,7 @@ class User {
     let position = at_in(&fx, "/app/Tree.java", "enum Color");
     let (change, _) = crate::move_refactoring::move_edit(
         &fx.db,
+        crate::WindowScope::All,
         position,
         &named_choice("newFile", "newFile", "Color"),
         crate::MoveKind::Type,
@@ -1478,6 +1519,7 @@ public class Target {
     let position = at_in(&fx, "/app/Outer.java", "class Inner");
     let (change, _) = crate::move_refactoring::move_edit(
         &fx.db,
+        crate::WindowScope::All,
         position,
         &choice("class", "app.Target"),
         crate::MoveKind::Type,
@@ -1520,6 +1562,7 @@ class Main {
     assert!(!parameter.is_field);
     let (change, warnings) = crate::move_refactoring::move_edit(
         &fx.db,
+        crate::WindowScope::All,
         position,
         &choice("parameter", "parameter:b"),
         crate::MoveKind::InstanceMethod,
@@ -1562,6 +1605,7 @@ class Main {
     assert!(field.is_field);
     let (change, warnings) = crate::move_refactoring::move_edit(
         &fx.db,
+        crate::WindowScope::All,
         position,
         &choice("field", "field:target"),
         crate::MoveKind::InstanceMethod,
@@ -1595,6 +1639,7 @@ class B {
     let position = at(&fx, "int m(B b)");
     let (change, warnings) = crate::move_refactoring::move_edit(
         &fx.db,
+        crate::WindowScope::All,
         position,
         &choice("parameter", "parameter:b"),
         crate::MoveKind::InstanceMethod,
@@ -1627,6 +1672,7 @@ class B {
     let position = at(&fx, "int m(B b)");
     let (change, _) = crate::move_refactoring::move_edit(
         &fx.db,
+        crate::WindowScope::All,
         position,
         &choice("parameter", "parameter:b"),
         crate::MoveKind::InstanceMethod,
@@ -1655,6 +1701,7 @@ class Main {
     let position = at(&fx, "int m(I i)");
     let (change, _) = crate::move_refactoring::move_edit(
         &fx.db,
+        crate::WindowScope::All,
         position,
         &choice("parameter", "parameter:i"),
         crate::MoveKind::InstanceMethod,
@@ -1686,6 +1733,7 @@ class B {
     let position = at(&fx, "int m(B b)");
     let (change, warnings) = crate::move_refactoring::move_edit(
         &fx.db,
+        crate::WindowScope::All,
         position,
         &choice("parameter", "parameter:b"),
         crate::MoveKind::InstanceMethod,
@@ -1717,6 +1765,7 @@ class B {
     let position = at(&fx, "int m(B b)");
     let error = crate::move_refactoring::move_edit(
         &fx.db,
+        crate::WindowScope::All,
         position,
         &choice("parameter", "parameter:b"),
         crate::MoveKind::InstanceMethod,
@@ -1744,6 +1793,7 @@ class B {
     let position = at(&fx, "int m(B b)");
     let error = crate::move_refactoring::move_edit(
         &fx.db,
+        crate::WindowScope::All,
         position,
         &choice("parameter", "parameter:b"),
         crate::MoveKind::InstanceMethod,
@@ -1823,6 +1873,7 @@ class B {
     let position = at(&fx, "int m(B b)");
     let error = crate::move_refactoring::move_edit(
         &fx.db,
+        crate::WindowScope::All,
         position,
         &choice("parameter", "parameter:b"),
         crate::MoveKind::StaticMember,
@@ -1857,6 +1908,7 @@ class B {
     ] {
         let error = crate::move_refactoring::move_edit(
             &fx.db,
+            crate::WindowScope::All,
             position,
             &destination,
             crate::MoveKind::InstanceMethod,

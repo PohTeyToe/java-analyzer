@@ -1268,11 +1268,12 @@ class Consumer { @Autowired Service serv$0ice; }
                 file_id,
                 offset: marker.range.start(),
             };
-            let refs: Vec<_> = references::find_all_refs(&fx.db, position, false)
-                .unwrap_or_default()
-                .into_iter()
-                .map(|r| r.range)
-                .collect();
+            let refs: Vec<_> =
+                references::find_all_refs(&fx.db, crate::WindowScope::All, position, false)
+                    .unwrap_or_default()
+                    .into_iter()
+                    .map(|r| r.range)
+                    .collect();
             for target in &marker.targets {
                 assert!(refs.contains(&target.range), "{marker:?} {refs:?}");
             }

@@ -11,7 +11,7 @@ use std::{
     sync::Arc,
 };
 
-use base_db::{workspace, Db, FileKind, SourceFile, SourceRootKind};
+use base_db::{workspace, Db, FileKind, SourceFile, SourceRootKind, WindowScope};
 use rustc_hash::{FxHashMap, FxHashSet};
 use smol_str::SmolStr;
 
@@ -1136,8 +1136,9 @@ fn source_direct_subtypes_tracked(
     Arc::new(map)
 }
 
-/// 工作区源码里 `class` 的所有（直接和间接）子类型，不含自身。
-pub fn source_subclasses(db: &dyn Db, class: ClassId) -> Vec<ClassId> {
+/// 工作区源码里 `class` 的所有（直接和间接）子类型，不含自身，只要 `scope` 里的。
+/// 经过范围外的类继承的也算。
+pub fn source_subclasses(db: &dyn Db, scope: WindowScope, class: ClassId) -> Vec<ClassId> {
     let map = source_direct_subtypes(db);
     let mut res: Vec<ClassId> = Vec::new();
     let mut seen: FxHashSet<ClassId> = FxHashSet::default();
@@ -1146,12 +1147,20 @@ pub fn source_subclasses(db: &dyn Db, class: ClassId) -> Vec<ClassId> {
     while let Some(current) = queue.pop() {
         for sub in map.get(&current).into_iter().flatten() {
             if seen.insert(*sub) {
-                res.push(*sub);
+                if class_in_scope(db, scope, *sub) {
+                    res.push(*sub);
+                }
                 queue.push(*sub);
             }
         }
     }
     res
+}
+
+/// 工作区源码里的类 `class` 是否在 `scope` 里。
+pub fn class_in_scope(db: &dyn Db, scope: WindowScope, class: ClassId) -> bool {
+    scope == WindowScope::All
+        || class_source_file(db, class).is_some_and(|file| scope.has_file(db, file.file_id(db)))
 }
 
 /// `sub` 是否等于 `sup` 或是它的子类型（按擦除后的类判断）。

@@ -22,7 +22,12 @@ fn change_signature(
         file_id,
         range: TextRange::empty(offset),
     };
-    let update = crate::change_signature::change_signature(&fx.db, range, &tracker)?;
+    let update = crate::change_signature::change_signature(
+        &fx.db,
+        crate::WindowScope::All,
+        range,
+        &tracker,
+    )?;
     Some(update.change.map(|change| apply_change(&fx, &change)))
 }
 
@@ -58,6 +63,7 @@ fn dialog_edit(
         .unwrap();
     let change = crate::change_signature::change_signature_edit(
         &fx.db,
+        crate::WindowScope::All,
         crate::FilePosition { file_id, offset },
         request,
     )?;
