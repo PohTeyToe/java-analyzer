@@ -1291,7 +1291,10 @@ fn refactorings_stay_in_the_window() {
         let found = probe(window);
         for (name, edit) in &found {
             assert_eq!(in_user(edit), expected, "{name}: {edit}");
-            assert!(edit.contains("/core/") || edit.contains("Round"), "{name}: {edit}");
+            assert!(
+                edit.contains("/core/") || edit.contains("Round"),
+                "{name}: {edit}"
+            );
         }
         assert_eq!(found, alone(&roots, probe));
     }
