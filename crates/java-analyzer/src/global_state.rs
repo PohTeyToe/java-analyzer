@@ -307,6 +307,7 @@ pub struct Snapshot {
     /// 请求的是排除的目录里的文件：`analysis` 里只有它自己和 JDK、依赖库
     pub excluded: bool,
     awaiting_maven: Arc<AwaitingMaven>,
+    pending_roots: Option<Arc<vfs::SourceRootIndex<bool>>>,
     isolated: Arc<Mutex<Option<IsolatedFile>>>,
 }
 
@@ -426,14 +427,29 @@ impl Snapshot {
         vfs.file_path(file_id).to_path_buf()
     }
 
-    /// 文件的诊断。所在模块的类路径还在等 Maven 时不报解析不到的名字。
+    /// 新打开的目录还没导入时只查语法。等 Maven 补全类路径时，先不报解析不到的名字。
     pub fn diagnostics(
         &self,
         file_id: FileId,
         config: &ide::DiagnosticsConfig,
     ) -> anyhow::Result<Vec<ide::Diagnostic>> {
+        let path = self.vfs_path(file_id);
+        if self.excluded
+            || self
+                .pending_roots
+                .as_ref()
+                .is_some_and(|roots| roots.get(&path) == Some(&true))
+        {
+            let syntax_only = ide::DiagnosticsConfig {
+                semantic: false,
+                unused_imports: false,
+                unused_symbols: false,
+                inspections: false,
+            };
+            return Ok(self.analysis.diagnostics(file_id, &syntax_only)?);
+        }
         let mut diagnostics = self.analysis.diagnostics(file_id, config)?;
-        if self.awaiting_maven.contains(&self.vfs_path(file_id)) {
+        if self.awaiting_maven.contains(&path) {
             diagnostics.retain(|d| !d.code.as_str().starts_with("unresolved-"));
         }
         Ok(diagnostics)
@@ -605,6 +621,8 @@ pub struct GlobalState {
     roots: Vec<PathBuf>,
     /// 每个客户端声明的根目录：某个根不再被任何客户端引用时卸载它对应的工程
     client_roots: FxHashMap<ClientId, Vec<PathBuf>>,
+    /// 每个窗口里，哪些目录还在等第一次导入。
+    pending_roots: FxHashMap<ClientId, Arc<vfs::SourceRootIndex<bool>>>,
     /// 各个窗口的范围，见 [`Self::update_scopes`]
     windows: FxHashMap<ClientId, (Arc<WindowProject>, WindowFiles)>,
     /// 每个打开的文件由哪些客户端打开：最后一个关闭或断开时才放掉编辑器里的文本
@@ -723,6 +741,7 @@ impl GlobalState {
             signatures: Arc::default(),
             roots: Vec::new(),
             client_roots: FxHashMap::default(),
+            pending_roots: FxHashMap::default(),
             windows: FxHashMap::default(),
             open_by: FxHashMap::default(),
             unload_roots: Vec::new(),
@@ -789,6 +808,7 @@ impl GlobalState {
         state.client_configs.insert(ClientId(0), config);
         state.client_roots.insert(ClientId(0), roots.clone());
         state.roots = roots;
+        state.update_scopes();
         state
     }
 
@@ -816,6 +836,7 @@ impl GlobalState {
             signatures: self.signatures.clone(),
             excluded: false,
             awaiting_maven: self.awaiting_maven.clone(),
+            pending_roots: None,
             isolated: self.isolated.clone(),
         }
     }
@@ -856,6 +877,9 @@ impl GlobalState {
         if let Some(config) = self.client_configs.get(&client) {
             snapshot.config = config.clone();
         }
+        if self.loading {
+            snapshot.pending_roots = self.pending_roots.get(&client).cloned();
+        }
         snapshot.lang = self
             .client_langs
             .get(&client)
@@ -877,6 +901,28 @@ impl GlobalState {
     /// 按各个窗口现在的根更新它们的范围。根变了当场就更新，不等重新导入：
     /// 别的窗口已经导入的根马上看得到，移除的根马上看不到。
     fn update_scopes(&mut self) {
+        self.pending_roots.clear();
+        for (&client, roots) in &self.client_roots {
+            let pending = |root: &PathBuf| {
+                let mut imports = self.root_modules.projects_of(std::slice::from_ref(root));
+                imports.next().is_none()
+            };
+            if !roots.iter().any(pending) {
+                continue;
+            }
+            // 已导入的源码根优先，其余文件按最近的工作区目录判断。
+            let imported = self
+                .root_modules
+                .projects_of(roots)
+                .flat_map(|project| &project.modules)
+                .flat_map(|module| &self.project.module(*module).source_roots)
+                .map(|root| (root.path.clone(), true, false));
+            let folders = roots
+                .iter()
+                .map(|root| (root.clone(), false, pending(root)));
+            let index = vfs::SourceRootIndex::new(imported.chain(folders));
+            self.pending_roots.insert(client, Arc::new(index));
+        }
         if !self.daemon {
             return;
         }
@@ -4354,6 +4400,160 @@ mod tests {
         assert!(!Arc::ptr_eq(&missing, &after));
         assert!(Arc::ptr_eq(&after, &reimport(&mut state)));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // 先让第一个目录导入完，再打开第二个。暂不处理第二次导入的结果，确保能检查导入期间的诊断。
+    fn check_import(
+        other: ClientId,
+        files: &[(&str, &str)],
+        (first, added, file): (&str, &str, &str),
+        during: &[&str],
+        after: &[&str],
+    ) {
+        if std::env::var_os("JAVA_HOME").is_none() {
+            return;
+        }
+        let project = crate::tests::TempProject::new(files);
+        let config = Config::new(&Default::default(), &serde_json::Value::Null, None);
+        let mut state =
+            GlobalState::new_daemon(config, Default::default(), Duration::from_secs(60));
+        let add = |state: &mut GlobalState, client, root| {
+            state.current_client = Some(client);
+            let uri = proto::path_to_url(&project.path(root)).unwrap();
+            state.on_notification(Notification::new(
+                lsp_types::notification::DidChangeWorkspaceFolders::METHOD.to_owned(),
+                serde_json::json!({"event": {"added": [{"uri": uri, "name": root}], "removed": []}}),
+            ));
+            assert!(state.loading);
+        };
+        let finish = |state: &mut GlobalState| {
+            while state.loading {
+                let task = state.task_rx.recv_timeout(Duration::from_secs(60)).unwrap();
+                state.on_task(task);
+            }
+        };
+        let codes = |state: &GlobalState, client, path: &str| -> Vec<_> {
+            let snap = state.snapshot_for(client);
+            let url = proto::path_to_url(&project.path(path)).unwrap();
+            let file = snap.file_id(&url).unwrap();
+            snap.diagnostics(file, &Default::default())
+                .unwrap()
+                .iter()
+                .map(|d| d.code.as_str())
+                .collect()
+        };
+        add(&mut state, ClientId(1), "one");
+        finish(&mut state);
+        let original = codes(&state, ClientId(1), first);
+        add(&mut state, other, added);
+        let path = project.path(file);
+        let text = std::fs::read_to_string(&path).unwrap();
+        state.vfs_mut().set_overlay(&path, Some(text));
+        state.process_changes();
+        assert_eq!(codes(&state, ClientId(1), first), original);
+        assert_eq!(codes(&state, other, file), during);
+        finish(&mut state);
+        assert_eq!(codes(&state, other, file), after);
+        assert_eq!(codes(&state, ClientId(1), first), original);
+    }
+
+    const IMPORT_CONFIG: &str = "[[module]]\nname = \"app\"\nsources = [\"src\"]\n";
+
+    const IMPORT_PATHS: (&str, &str, &str) = ("one/src/app/A.java", "two", "two/src/app/Use.java");
+
+    #[test]
+    fn unresolved_names_wait_for_the_windows_first_import() {
+        check_import(
+            ClientId(2),
+            &[
+                ("one/java-analyzer.toml", IMPORT_CONFIG),
+                ("one/src/app/A.java", "package app; class A { Unknown x; }"),
+                ("two/java-analyzer.toml", IMPORT_CONFIG),
+                (
+                    "two/src/app/Use.java",
+                    "package app; class Use { Local value; Missing other; }",
+                ),
+                ("two/src/app/Local.java", "package app; class Local {}"),
+            ],
+            IMPORT_PATHS,
+            &[],
+            &["unresolved-type"],
+        );
+    }
+
+    #[test]
+    fn another_checkout_cannot_supply_types_during_import() {
+        check_import(
+            ClientId(2),
+            &[
+                ("one/java-analyzer.toml", IMPORT_CONFIG),
+                (
+                    "one/src/app/Api.java",
+                    "package app; public interface Api { int old(); }",
+                ),
+                (
+                    "one/src/app/A.java",
+                    "package app; class A implements Api { public int old() { return 1; } }",
+                ),
+                ("two/java-analyzer.toml", IMPORT_CONFIG),
+                (
+                    "two/src/app/Api.java",
+                    "package app; public interface Api { String fresh(); }",
+                ),
+                (
+                    "two/src/app/Use.java",
+                    r#"package app; class Use implements Api { @Override public String fresh() { return ""; } }"#,
+                ),
+            ],
+            IMPORT_PATHS,
+            &[],
+            &[],
+        );
+    }
+
+    #[test]
+    fn adding_a_folder_only_delays_its_own_semantic_diagnostics() {
+        check_import(
+            ClientId(1),
+            &[
+                ("one/java-analyzer.toml", IMPORT_CONFIG),
+                ("one/src/app/A.java", "package app; class A { Unknown x; }"),
+                ("two/java-analyzer.toml", IMPORT_CONFIG),
+                (
+                    "two/src/app/Use.java",
+                    "package app; class Use { Local value; int n = ; }",
+                ),
+                ("two/src/app/Local.java", "package app; class Local {}"),
+            ],
+            IMPORT_PATHS,
+            &["syntax-error"],
+            &["syntax-error"],
+        );
+    }
+
+    #[test]
+    fn adding_an_imported_maven_module_keeps_its_diagnostics() {
+        let file = "one/app/src/main/java/app/Use.java";
+        check_import(
+            ClientId(1),
+            &[
+                (
+                    "one/pom.xml",
+                    "<project><modelVersion>4.0.0</modelVersion><groupId>g</groupId>
+                     <artifactId>root</artifactId><version>1</version><packaging>pom</packaging>
+                     <modules><module>app</module></modules></project>",
+                ),
+                (
+                    "one/app/pom.xml",
+                    "<project><modelVersion>4.0.0</modelVersion><groupId>g</groupId>
+                     <artifactId>app</artifactId><version>1</version></project>",
+                ),
+                (file, "package app; class Use { Missing x; }"),
+            ],
+            (file, "one/app", file),
+            &["unresolved-type"],
+            &["unresolved-type"],
+        );
     }
 
     #[test]
