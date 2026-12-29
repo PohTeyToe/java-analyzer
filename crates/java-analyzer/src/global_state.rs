@@ -42,8 +42,7 @@ pub enum Task {
         url: Url,
         version: Option<i32>,
         diagnostics: Vec<lsp_types::Diagnostic>,
-        /// 本次诊断要推给哪些客户端（各客户端的 pullDiagnostics 能力可能不同）
-        clients: Vec<ClientId>,
+        client: ClientId,
     },
     ProjectLoaded(Box<ProjectLoad>),
     /// 后台运行的 Maven 结束了；取消了时没有结果
@@ -1622,7 +1621,7 @@ impl GlobalState {
         }
     }
 
-    /// 通知所有客户端：共享工作区时诊断等结果要广播，不能只发给主窗口。
+    /// 通知所有客户端，不能只发给主窗口。
     fn notify_all<N: lsp_types::notification::Notification>(&self, params: N::Params) {
         let params = serde_json::to_value(params).unwrap_or(serde_json::Value::Null);
         let message = Message::Notification(Notification {
@@ -2370,7 +2369,8 @@ impl GlobalState {
                 let Ok(path) = proto::url_to_path(&p.text_document.uri) else {
                     return;
                 };
-                self.open_by
+                let opened_here = self
+                    .open_by
                     .entry(path.clone())
                     .or_default()
                     .insert(self.current_client.unwrap_or(ClientId(0)));
@@ -2378,12 +2378,10 @@ impl GlobalState {
                 let file_id = self
                     .vfs_mut()
                     .set_overlay(&path, Some(p.text_document.text));
-                let first_open = self
-                    .open_files
-                    .insert(file_id, p.text_document.version)
-                    .is_none();
-                // 内容和磁盘上一致时 VFS 不记变更；打开本身要告诉分析层（ide::Change::opened）
-                if first_open && path.extension().is_some_and(|ext| ext == "java") {
+                self.open_files.insert(file_id, p.text_document.version);
+                // 内容和磁盘上一致时 VFS 不记变更；打开本身要告诉分析层（ide::Change::opened）。
+                // 同一个文件在另一个窗口打开时，文本没变也要给它推送诊断。
+                if opened_here && path.extension().is_some_and(|ext| ext == "java") {
                     self.pending_opens.push(file_id);
                 }
                 self.signatures
@@ -3022,32 +3020,29 @@ impl GlobalState {
         }
     }
 
-    /// push 模型：为所有打开的文件重新计算诊断，只推给不支持拉取的客户端。
+    /// push 模型：只推给打开着该文件且不支持拉取的客户端。
     fn push_diagnostics(&mut self) {
-        let targets: Vec<ClientId> = self
-            .clients
-            .lock()
-            .unwrap()
-            .keys()
-            .copied()
-            .filter(|client| {
-                self.client_config(*client)
-                    .is_some_and(|cfg| !cfg.pull_diagnostics)
-            })
-            .collect();
-        if targets.is_empty() {
+        if !self.any_client_config(|cfg| !cfg.pull_diagnostics) {
             return;
         }
-        let open: Vec<(FileId, i32)> = self.open_files.iter().map(|(id, v)| (*id, *v)).collect();
-        for target in targets {
-            // 不同客户端的语言/配置可能不同，各算各的诊断；只推给这一个客户端。
-            for (file_id, version) in &open {
-                let mut snap = self.snapshot_for(target);
+        for (&file_id, &version) in &self.open_files {
+            let owners = {
+                let vfs = self.vfs.read().unwrap_or_else(|e| e.into_inner());
+                self.open_by.get(vfs.file_path(file_id))
+            };
+            let Some(owners) = owners else { continue };
+            for &client in owners {
+                if self
+                    .client_config(client)
+                    .is_none_or(|cfg| cfg.pull_diagnostics)
+                {
+                    continue;
+                }
+                let mut snap = self.snapshot_for(client);
                 let isolate = (!self.excluded_folders.is_empty())
-                    .then(|| self.isolation_of(snap.vfs_path(*file_id)))
+                    .then(|| self.isolation_of(snap.vfs_path(file_id)))
                     .flatten();
                 let tx = self.task_tx.clone();
-                let (file_id, version) = (*file_id, *version);
                 self.pool.spawn(Tier::Normal, move || {
                     base_db::set_lang(snap.lang);
                     if let Some(isolate) = isolate {
@@ -3061,7 +3056,7 @@ impl GlobalState {
                             url,
                             version: Some(version),
                             diagnostics,
-                            clients: vec![target],
+                            client,
                         });
                     }
                 });
@@ -3845,42 +3840,38 @@ impl GlobalState {
                 url,
                 version,
                 diagnostics,
-                clients,
+                client,
             } => {
-                // 过期的结果（文件在计算期间又被改了）直接丢弃
-                let current = proto::url_to_path(&url)
+                // 计算期间这个窗口可能已经关掉文件，另一个窗口还开着同一版本。
+                let Ok(path) = proto::url_to_path(&url) else {
+                    return;
+                };
+                let current = self
+                    .vfs
+                    .read()
                     .ok()
-                    .and_then(|path| self.vfs.read().ok()?.file_id(&path))
+                    .and_then(|vfs| vfs.file_id(&path))
                     .and_then(|id| self.open_files.get(&id).copied());
-                if version.is_some() && current != version {
+                if current != version
+                    || !self
+                        .open_by
+                        .get(&path)
+                        .is_some_and(|owners| owners.contains(&client))
+                    || self.shutting_down.contains(&client)
+                    || self
+                        .client_config(client)
+                        .is_none_or(|cfg| cfg.pull_diagnostics)
+                {
                     return;
                 }
-                let params = serde_json::to_value(lsp_types::PublishDiagnosticsParams {
-                    uri: url,
-                    diagnostics,
-                    version,
-                })
-                .unwrap_or(serde_json::Value::Null);
-                let message = Message::Notification(Notification {
-                    method: lsp_types::notification::PublishDiagnostics::METHOD.to_owned(),
-                    params,
-                });
-                let senders: Vec<Sender<Message>> = {
-                    let map = self.clients.lock().unwrap();
-                    clients
-                        .iter()
-                        .filter(|client| {
-                            !self.shutting_down.contains(client)
-                                && self
-                                    .client_config(**client)
-                                    .is_some_and(|cfg| !cfg.pull_diagnostics)
-                        })
-                        .filter_map(|client| map.get(client).cloned())
-                        .collect()
-                };
-                for sender in senders {
-                    let _ = sender.send(message.clone());
-                }
+                self.notify_to::<lsp_types::notification::PublishDiagnostics>(
+                    client,
+                    lsp_types::PublishDiagnosticsParams {
+                        uri: url,
+                        diagnostics,
+                        version,
+                    },
+                );
             }
             Task::ProjectLoaded(load) => self.on_project_loaded(*load),
             Task::MavenFinished {
