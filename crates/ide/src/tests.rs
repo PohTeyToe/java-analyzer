@@ -8542,6 +8542,142 @@ mod class_path_reads_in_queries {
     }
 }
 
+/// A window with a `module-info.java` reads the module declarations of its own jars and of the JDK,
+/// not those of the jars of other windows.
+#[test]
+fn module_declarations_are_read_from_the_jars_of_the_window() {
+    use std::{
+        path::{Path, PathBuf},
+        sync::{
+            atomic::{AtomicUsize, Ordering},
+            Arc,
+        },
+    };
+
+    use base_db::{SourceRootKind, WindowFiles, WindowProject};
+    use classfile::{ClassContainer, ClassPath, ModuleDescriptor};
+    use ide_diagnostics::DiagnosticsConfig;
+
+    use crate::{AnalysisHost, Change, FileChange, FileId, FileKind};
+
+    struct Jar {
+        path: PathBuf,
+        jdk: bool,
+        modules: &'static [&'static str],
+        reads: AtomicUsize,
+    }
+
+    impl ClassContainer for Jar {
+        fn display_name(&self) -> String {
+            self.path.display().to_string()
+        }
+        fn path(&self) -> &Path {
+            &self.path
+        }
+        fn is_jdk(&self) -> bool {
+            self.jdk
+        }
+        fn class_names(&self) -> Vec<String> {
+            Vec::new()
+        }
+        fn read_class(&self, _: &str) -> Option<Vec<u8>> {
+            None
+        }
+        fn modules(&self) -> Vec<ModuleDescriptor> {
+            self.reads.fetch_add(1, Ordering::Relaxed);
+            let module = |name: &&str| ModuleDescriptor {
+                name: (*name).to_owned(),
+                ..Default::default()
+            };
+            self.modules.iter().map(module).collect()
+        }
+    }
+
+    let jar = |name: &str, jdk, modules| {
+        Arc::new(Jar {
+            path: Path::new("/nonexistent").join(name),
+            jdk,
+            modules,
+            reads: AtomicUsize::new(0),
+        })
+    };
+    let jars = [
+        jar("first.jar", false, &["shared"]),
+        jar("second.jar", false, &["shared", "second"]),
+        jar("far.jar", false, &["far"]),
+        jar("jdk", true, &["java.base", "java.sql"]),
+    ];
+    let reads = || {
+        let reads = jars.iter();
+        reads
+            .map(|jar| jar.reads.load(Ordering::Relaxed))
+            .collect::<Vec<_>>()
+    };
+    let kind = FileKind::Workspace {
+        module: None,
+        root: SourceRootKind::Main,
+    };
+    let mut files = vec![
+        ("/one/module-info.java", "module one { requires shared; }"),
+        ("/one/p/A.java", "package p; class A {}"),
+        ("/two/module-info.java", "module two { requires far; }"),
+        ("/two/q/B.java", "package q; class B {}"),
+    ];
+    let minicore = test_fixture::split_fixture(test_fixture::MINICORE);
+    files.extend(minicore.iter().map(|(path, text)| (&path[..], &text[..])));
+    let files = files.into_iter().enumerate().map(|(i, (path, text))| {
+        let change = FileChange::at_path(path, Arc::from(text), kind);
+        (FileId(i as u32), Some(change))
+    });
+    let containers = jars.iter().cloned().map(|jar| jar as _).collect();
+    let class_path = ClassPath::build(containers);
+    let mut host = AnalysisHost::new();
+    host.apply_change(Change {
+        files: files.collect(),
+        class_paths: Some(Arc::new(base_db::ClassPaths::single(class_path))),
+        ..Change::default()
+    });
+    let window = |number, root: &str, libraries: &[u32]| {
+        let project = WindowProject {
+            libraries: libraries.iter().copied().collect(),
+            ..Default::default()
+        };
+        let files = WindowFiles {
+            roots: vec![root.into()],
+            ..Default::default()
+        };
+        (number, Arc::new(project), files)
+    };
+    host.set_windows(vec![window(1, "/one", &[0, 1]), window(2, "/two", &[1, 2])]);
+
+    let names = |window: u64, file: u32| {
+        let analysis = host.analysis(host.window_scope(window));
+        let config = DiagnosticsConfig::default();
+        analysis.diagnostics(FileId(file), &config).unwrap();
+        let graph = |db: &ide_db::RootDatabase| {
+            let source = base_db::source_file(db, FileId(file)).unwrap();
+            let graph = hir::module_graph(db, source);
+            let shared = graph.get("shared").unwrap().container.clone();
+            (graph.names(), shared.unwrap())
+        };
+        analysis.with_db(graph).unwrap()
+    };
+    let (modules, shared) = names(1, 1);
+    assert_eq!(
+        modules,
+        ["java.base", "java.sql", "one", "second", "shared"]
+    );
+    assert!(shared.ends_with("first.jar"), "{shared:?}");
+    assert_eq!(reads(), [1, 1, 0, 1]);
+    let (modules, shared) = names(2, 3);
+    assert_eq!(
+        modules,
+        ["far", "java.base", "java.sql", "second", "shared", "two"]
+    );
+    assert!(shared.ends_with("second.jar"), "{shared:?}");
+    assert_eq!(reads(), [1, 1, 1, 1]);
+}
+
 /// 方法引用按固定个数找不到适用的重载时，按可变参数展开再找（JLS 15.13.1、15.12.2.4），
 /// 不能退回第一个声明的重载。
 #[test]
