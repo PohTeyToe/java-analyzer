@@ -10337,11 +10337,9 @@ fn lambdas_and_method_references_are_compiled() {
 
     client.request("continue", json!({"threadId": thread}));
     client.wait_event("terminated");
-    assert!(
-        client.output.contains("scope\nhello alice"),
-        "{}",
-        client.output
-    );
+    // Windows 上 println 输出的是 \r\n
+    let output = client.output.replace("\r\n", "\n");
+    assert!(output.contains("scope\nhello alice"), "{output}");
     client.finish();
     std::fs::remove_dir_all(dir).ok();
 }

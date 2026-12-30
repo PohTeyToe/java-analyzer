@@ -966,16 +966,26 @@ impl TempDir {
             std::process::id(),
             NEXT.fetch_add(1, Ordering::Relaxed)
         ));
-        let mut builder = std::fs::DirBuilder::new();
-        #[cfg(unix)]
-        std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
         // 上一个同进程号的会话异常退出时可能留下目录
         if path.exists() {
             std::fs::remove_dir_all(&path)?;
         }
-        builder.create(&path)?;
+        create_private_dir(&path)?;
         Ok(TempDir(path))
     }
+}
+
+/// 建一个别的用户进不去的目录。
+#[cfg(unix)]
+fn create_private_dir(path: &Path) -> std::io::Result<()> {
+    use std::os::unix::fs::DirBuilderExt as _;
+    std::fs::DirBuilder::new().mode(0o700).create(path)
+}
+
+/// Windows 上临时目录本来就在用户自己的目录里。
+#[cfg(not(unix))]
+fn create_private_dir(path: &Path) -> std::io::Result<()> {
+    std::fs::create_dir(path)
 }
 
 impl Drop for TempDir {
