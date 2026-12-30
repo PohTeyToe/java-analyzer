@@ -214,14 +214,21 @@ fn warnings_of_a_closed_window_are_dropped() {
     assert_warned(&mut b, &two, &["second.jar"]);
 }
 
+/// 代替 Maven 的 `mvnw`：执行 `run` 之后失败。`-v` 要成功，不然它算是坏了的，`PATH` 上有能用的 `mvn`
+/// 时会改用那个。
+#[cfg(unix)]
+fn failing_mvnw(run: &str) -> String {
+    format!("#!/bin/sh\n[ \"$1\" = -v ] && exit 0\n{run}\nexit 1\n")
+}
+
 /// 几个窗口等同一次 Maven 时，其中一个关掉了，或者改好了自己的 POM：别的窗口照样看到自己的结果。
 #[cfg(unix)]
 #[test]
 fn maven_warnings_survive_changes_in_other_windows() {
     let modules = "<packaging>pom</packaging><modules><module>app</module></modules><dependencies>";
-    let slow = "#!/bin/sh\ncase \"$*\" in *dependency:list*) ;; *) exit 1;; esac\n\
+    let slow = "case \"$*\" in *dependency:list*) ;; *) exit 1;; esac\n\
                 cd \"$(dirname \"$0\")\"; touch started\n\
-                for i in 1 2 3 4 5 6 7 8 9; do sleep 1; done\nexit 1\n";
+                for i in 1 2 3 4 5 6 7 8 9; do sleep 1; done";
     for closes in [true, false] {
         let project = project(&[
             file(
@@ -229,9 +236,9 @@ fn maven_warnings_survive_changes_in_other_windows() {
                 pom("ja.one", "", "all", &[]).replace("<dependencies>", modules),
             ),
             file("all/app/pom.xml", pom("ja.one", "", "app", &["lost"])),
-            file("all/mvnw", "#!/bin/sh\nexit 1\n"),
+            file("all/mvnw", failing_mvnw("")),
             file("two/pom.xml", pom("ja.two", "", "two", &["gone"])),
-            file("two/mvnw", slow),
+            file("two/mvnw", failing_mvnw(slow)),
         ]);
         let (all, app, two) = (
             project.path("all"),
@@ -271,7 +278,7 @@ fn wait_for_file(file: &Path) {
 #[test]
 fn maven_of_another_window_repeats_nothing() {
     let project = project(&[
-        file("mvnw", "#!/bin/sh\nexit 1\n"),
+        file("mvnw", failing_mvnw("")),
         file("one/pom.xml", pom("ja.known", "", "one", &["lost"])),
         file("two/pom.xml", pom("ja.known", "", "two", &["gone"])),
         file("three/java-analyzer.toml", CONFIG),
@@ -313,7 +320,7 @@ echo "{\"name\":\"g\",\"dir\":\"$here\",\"buildDir\":\"$here/build\",\"sourceSet
         file("two/java-analyzer.toml", missing("second.jar")),
         file("two/src/B.java", "class B {}"),
         file("slow/m/pom.xml", pom("ja.slow", "", "m", &["gone"])),
-        file("slow/m/mvnw", "#!/bin/sh\nexit 1\n"),
+        file("slow/m/mvnw", failing_mvnw("")),
         file("slow/g/build.gradle", ""),
         file("slow/g/settings.gradle", ""),
         file("slow/g/gradlew", WAITING),
@@ -427,7 +434,7 @@ fn a_single_window_is_warned_after_every_import() {
         file("two/src/B.java", "class B {}"),
         file("mvn/pom.xml", maven.clone()),
         file("mvn/java-analyzer.toml", "bad\n"),
-        file("mvn/mvnw", "#!/bin/sh\nexit 1\n"),
+        file("mvn/mvnw", failing_mvnw("")),
     ]);
     let check = |client: &mut Client, root: &Path, expected: &[&str]| {
         let heard = heard(client, root);
