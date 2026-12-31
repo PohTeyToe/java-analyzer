@@ -872,10 +872,19 @@ fn generate_object_methods(ctx: &AssistCtx<'_>, out: &mut Vec<Assist>) {
 
         let mut hash = vec!["@Override".to_owned(), "public int hashCode() {".to_owned()];
         if !old_level {
-            let names: Vec<&str> = fields.iter().map(|f| f.name.as_str()).collect();
+            let args: Vec<_> = fields
+                .iter()
+                .map(|f| {
+                    if f.ty.ends_with("[]") {
+                        format!("java.util.Arrays.hashCode({})", f.name)
+                    } else {
+                        f.name.clone()
+                    }
+                })
+                .collect();
             hash.push(format!(
                 "    return java.util.Objects.hash({});",
-                names.join(", ")
+                args.join(", ")
             ));
         } else if fields.is_empty() {
             hash.push("    return 0;".to_owned());

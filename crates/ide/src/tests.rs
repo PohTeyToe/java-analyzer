@@ -4092,7 +4092,7 @@ fn assist_equals_hash_code_follows_language_level() {
         "{text}"
     );
     assert!(
-        text.contains("return java.util.Objects.hash(x, name, data);"),
+        text.contains("return java.util.Objects.hash(x, name, java.util.Arrays.hashCode(data));"),
         "{text}"
     );
     assert!(!text.contains("31 * result"), "{text}");
