@@ -500,6 +500,23 @@ impl Ctx<'_> {
             crate::lombok_constructors::may_be_lombok(annotation, decl, &self.imports)
                 && !crate::lombok_constructors::has_no_effect(annotation, decl, &self.imports)
         });
+        // @Accessors 的每个参数取最近的显式设置。外层类型的参数排在本类之后，先找到的生效。
+        if outer.is_some() && (!lombok.class.is_empty() || !lombok.fields.is_empty()) {
+            for outer in crate::lombok_constructors::enclosing_types(decl) {
+                for annotation in outer.modifier_list().iter().flat_map(|m| m.annotations()) {
+                    let Some(name) = annotation.name().map(|n| n.text()) else {
+                        continue;
+                    };
+                    if name.rsplit('.').next() == Some("Accessors")
+                        && crate::lombok_constructors::may_be_lombok(&name, &outer, &self.imports)
+                    {
+                        lombok
+                            .class
+                            .extend(crate::lombok::annotation_options(&annotation, &name));
+                    }
+                }
+            }
+        }
         let known = |what| {
             let unknown_config = match what {
                 Known::Constructors => self.lombok_config.unknown_constructors,
