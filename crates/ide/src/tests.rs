@@ -3993,6 +3993,56 @@ public class Probe {}
 }
 
 #[test]
+fn assist_create_method_declares_type_parameters() {
+    for (source, expected) in [
+        // 所在方法、构造器的，连同上界里用到的
+        (
+            "class Main { static <A, T extends A, U> T f(T x) { return co$0py(x); } }",
+            "private static <A, T extends A> T copy(T x) {",
+        ),
+        (
+            "import java.util.List;\nclass Main { <T> Main(List<T> x) { Runnable r = () -> { co$0py(x); }; } }",
+            "private <T> void copy(List<T> x) {",
+        ),
+        // 匿名类写成它的父类
+        (
+            "import java.util.ArrayList;\nclass Main { <T> void f() { co$0py(new ArrayList<T>() {}); } }",
+            "private <T> void copy(ArrayList<T> arrayList) {",
+        ),
+        // 类自己的
+        (
+            "class Main<T> { T f(T x) { return co$0py(x); } }",
+            "private T copy(T x) {",
+        ),
+        (
+            "class Main<T extends Number> { T v; <T extends CharSequence> void f(T x) { co$0py(v); } }",
+            "private void copy(T v) {",
+        ),
+        (
+            "class Main<T extends Number> { T v; <T extends CharSequence> void f(T x) { v = co$0py(); } }",
+            "private T copy() {",
+        ),
+        // 名字也是类名：声明了会让签名里的类变成类型参数
+        (
+            "class Main { Number n; <Number extends Integer> void f(Number x) { co$0py(x, n); } }",
+            "private void copy(Number x, Number n) {",
+        ),
+        (
+            "import java.util.List;\nclass Main { static class T {} static class A extends T {} <T extends A> void f(T x, List<Main.T> v) { co$0py(x, v); } }",
+            "private void copy(T x, List<Main.T> v) {",
+        ),
+        // 上界是局部类，在外面的类里写不出来
+        (
+            "class Main { static class T {} void f() { class L extends T { <T extends L> void g(T x) { co$0py(x); } } } }",
+            "private void copy(T x) {",
+        ),
+    ] {
+        let text = assist(&fixture(source), "create_method").unwrap();
+        assert!(text.contains(expected), "{text}");
+    }
+}
+
+#[test]
 fn assist_organize_imports() {
     let fx = fixture(
         "import java.util.Map;\nimport java.util.List;\nimport static java.lang.Math.max;\nimport java.util.List;\nimport java.util.Set;\n\nclass Ma$0in {\n    List<String> xs;\n    Map<String, String> m;\n    int f() { return max(1, 2); }\n}\n",

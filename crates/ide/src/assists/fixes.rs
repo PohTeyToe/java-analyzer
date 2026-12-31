@@ -1,6 +1,6 @@
 //! 针对诊断的快速修复：光标在出错的位置上时提供。
 
-use hir::{class_data, is_subtype, ClassKind, Definition, Ty};
+use hir::{class_data, is_subtype, ClassKind, Definition, GenericOwner, Ty, TypeParamId};
 use ide_db::{imports::insert_import, TextEdit};
 use syntax::{
     ast::{self, AstNode},
@@ -95,13 +95,18 @@ fn is_static_callable(callable: &SyntaxNode) -> bool {
 
 /// 表达式所在位置期望的类型的写法（声明的类型、方法的返回类型、条件）。
 pub(super) fn expected_type_text(ctx: &AssistCtx<'_>, expr: &SyntaxNode) -> Option<String> {
+    expected_type(ctx, expr).map(|(text, _)| text)
+}
+
+/// [`expected_type_text`] 和它对应的类型。
+fn expected_type(ctx: &AssistCtx<'_>, expr: &SyntaxNode) -> Option<(String, Ty)> {
     let parent = expr.parent()?;
     match parent.kind() {
-        SyntaxKind::EXPR_STMT => Some("void".to_owned()),
+        SyntaxKind::EXPR_STMT => Some(("void".to_owned(), Ty::Void)),
         SyntaxKind::VARIABLE_DECLARATOR => {
             let ty = parent.parent()?.children().find_map(ast::Type::cast)?;
             let text = ty.syntax().text().to_string();
-            (text != "var").then_some(text)
+            (text != "var").then(|| (text, ctx.sema.resolve_type(ctx.file, &ty)))
         }
         SyntaxKind::RETURN_STMT => {
             let method = parent.ancestors().find_map(|a| {
@@ -113,13 +118,14 @@ pub(super) fn expected_type_text(ctx: &AssistCtx<'_>, expr: &SyntaxNode) -> Opti
             let ty = method.return_type()?;
             // `<T> @A void m()` 的注解也在类型节点里
             Some(if ty.is_void() {
-                "void".to_owned()
+                ("void".to_owned(), Ty::Void)
             } else {
-                ty.syntax().text().to_string()
+                let text = ty.syntax().text().to_string();
+                (text, ctx.sema.resolve_type(ctx.file, &ty))
             })
         }
         SyntaxKind::IF_STMT | SyntaxKind::WHILE_STMT | SyntaxKind::DO_WHILE_STMT => {
-            Some("boolean".to_owned())
+            Some(("boolean".to_owned(), Ty::BOOLEAN))
         }
         // `x + 1`：按另一个操作数的类型来猜
         SyntaxKind::BINARY_EXPR => {
@@ -130,20 +136,87 @@ pub(super) fn expected_type_text(ctx: &AssistCtx<'_>, expr: &SyntaxNode) -> Opti
                 .find(|operand| operand.syntax() != expr)?;
             let ty = ctx.sema.type_of_expr(ctx.file, &other)?;
             (!ty.contains_unknown() && !ty.contains_intersection() && !matches!(ty, Ty::Null))
-                .then(|| hir::denotable(ctx.db, &ty).display(ctx.db))
+                .then(|| (hir::denotable(ctx.db, &ty).display(ctx.db), ty))
         }
         SyntaxKind::ASSIGN_EXPR => {
             let assign = ast::AssignExpr::cast(parent)?;
             let lhs = assign.lhs()?;
-            if lhs.syntax() == expr {
-                let rhs = assign.rhs()?;
-                Some(ty_text(ctx, ctx.sema.type_of_expr(ctx.file, &rhs).as_ref()))
+            let other = if lhs.syntax() == expr {
+                assign.rhs()?
             } else {
-                Some(ty_text(ctx, ctx.sema.type_of_expr(ctx.file, &lhs).as_ref()))
-            }
+                lhs
+            };
+            let ty = ctx.sema.type_of_expr(ctx.file, &other);
+            Some((ty_text(ctx, ty.as_ref()), ty.unwrap_or_default()))
         }
         _ => None,
     }
+}
+
+/// 建在 `target` 里、签名用到 `tys` 的方法要声明的类型参数（连同上界里用到的）：调用所在的方法或
+/// 构造器 `callable` 自己声明的那些，按原来的写法和顺序。
+///
+/// 名字在 `target` 里已经有所指，或者签名里有别的类写成这个名字时返回 `None`，签名照旧：声明了
+/// 会改变它的意思。`callable` 不是 `target` 的成员（在匿名类、局部类里）时也一样。
+fn type_params_to_declare(
+    ctx: &AssistCtx<'_>,
+    callable: &SyntaxNode,
+    target: &ast::TypeDecl,
+    tys: &[Ty],
+) -> Option<String> {
+    let db = ctx.db;
+    // 和写出来的一致：匿名类写成它的父类
+    let tys: Vec<Ty> = tys.iter().map(|ty| hir::denotable(db, ty)).collect();
+    let owner = GenericOwner::Method(ctx.sema.method_of_decl(ctx.file, callable)?);
+    let params: Vec<(TypeParamId, ast::TypeParam)> = callable
+        .children()
+        .find_map(ast::TypeParamList::cast)?
+        .type_params()
+        .enumerate()
+        .map(|(idx, param)| {
+            (
+                TypeParamId {
+                    owner,
+                    idx: idx as u32,
+                },
+                param,
+            )
+        })
+        .collect();
+    let mut used: Vec<TypeParamId> = Vec::new();
+    let mut pending = tys.clone();
+    while let Some(ty) = pending.pop() {
+        for (id, _) in &params {
+            if !used.contains(id) && ty.mentions_params_where(&|other| other == *id) {
+                used.push(*id);
+                pending.extend(hir::type_param_bounds(db, *id).iter().cloned());
+            }
+        }
+    }
+    let scope = ctx.sema.type_scope(ctx.file, target.body()?.syntax());
+    let taken = used.iter().any(|id| {
+        let name = hir::type_param_name(db, *id);
+        let mut taken = hir::resolve_simple_type(db, &scope, &name).is_some();
+        for ty in &tys {
+            // 没有 import 的类也按简单名写；成员类写成 `Outer.Inner`，看最外层的名字
+            ty.display_with(db, &mut |class| {
+                let outer = std::iter::successors(Some(class), |c| hir::outer_class(db, *c)).last();
+                let data = outer.and_then(|class| class_data(db, class));
+                taken |= data.is_some_and(|data| data.name == name);
+                false
+            });
+        }
+        taken
+    });
+    if taken {
+        return None;
+    }
+    let declared: Vec<String> = params
+        .iter()
+        .filter(|(id, _)| used.contains(id))
+        .map(|(_, param)| param.syntax().text().to_string())
+        .collect();
+    (!declared.is_empty()).then(|| format!("<{}> ", declared.join(", ")))
 }
 
 /// 调用了不存在的方法（不带接收者或 `this.`）：在当前类里创建它。
@@ -165,10 +238,14 @@ pub(super) fn create_method(ctx: &AssistCtx<'_>, out: &mut Vec<Assist>) {
         .map(|l| l.args().collect())
         .unwrap_or_default();
     let mut used: Vec<String> = Vec::new();
+    // 签名里写出来的类型（写不出来的已经换成 `Object`）
+    let mut tys: Vec<Ty> = Vec::new();
     let params: Vec<String> = args
         .iter()
         .map(|arg| {
-            let ty = ty_text(ctx, ctx.sema.type_of_expr(ctx.file, arg).as_ref());
+            let arg_ty = ctx.sema.type_of_expr(ctx.file, arg);
+            let ty = ty_text(ctx, arg_ty.as_ref());
+            tys.extend(arg_ty.filter(|_| ty != "Object"));
             let base = match arg {
                 ast::Expr::NameExpr(name) => name.syntax().text().to_string(),
                 _ => name_for_type(&ty),
@@ -183,10 +260,18 @@ pub(super) fn create_method(ctx: &AssistCtx<'_>, out: &mut Vec<Assist>) {
             format!("{ty} {name}")
         })
         .collect();
-    let ret = expected_type_text(ctx, call.syntax()).unwrap_or_else(|| "Object".to_owned());
-    let is_static = enclosing_callable(call.syntax()).is_some_and(|c| is_static_callable(&c));
+    let (ret, ret_ty) =
+        expected_type(ctx, call.syntax()).unwrap_or_else(|| ("Object".to_owned(), Ty::Unknown));
+    if ret != "Object" {
+        tys.push(ret_ty);
+    }
+    let callable = enclosing_callable(call.syntax());
+    let is_static = callable.as_ref().is_some_and(is_static_callable);
+    let type_params = callable
+        .and_then(|c| type_params_to_declare(ctx, &c, &decl, &tys))
+        .unwrap_or_default();
     let mut lines = vec![format!(
-        "private {}{ret} {}({}) {{",
+        "private {}{type_params}{ret} {}({}) {{",
         if is_static { "static " } else { "" },
         name_ref.text(),
         params.join(", ")
