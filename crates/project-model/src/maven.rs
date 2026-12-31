@@ -17,7 +17,7 @@ use std::{
     cmp::Ordering,
     collections::VecDeque,
     ffi::OsString,
-    path::{Component, Path, PathBuf},
+    path::{Path, PathBuf},
     process::Command,
     sync::{Arc, LazyLock, Mutex},
     time::{Duration, Instant},
@@ -4175,22 +4175,14 @@ fn module_pom(dir: &Path, module: &str) -> PathBuf {
 
 /// `<sourceDirectory>` 这类配置写的源码目录。
 fn source_path(eff: &Effective, dir: &str) -> PathBuf {
-    crate::without_cur_dirs(&eff.dir.join(interpolate(dir, &eff.properties)))
-}
-
-fn without_parent_dirs(path: PathBuf) -> PathBuf {
-    if path.components().any(|part| part == Component::ParentDir) {
-        inputs::canonicalize(&path).unwrap_or(path)
-    } else {
-        path
-    }
+    crate::source_dir(&eff.dir, interpolate(dir, &eff.properties))
 }
 
 fn source_roots(eff: &Effective) -> Vec<SourceRoot> {
-    let resolve = |dir: &str| source_path(eff, dir);
+    let resolve = |dir: &str| PathBuf::from(interpolate(dir, &eff.properties));
     let mut roots = Vec::new();
     let mut add = |path: PathBuf, kind, configured| {
-        let path = without_parent_dirs(path);
+        let path = crate::source_dir(&eff.dir, path);
         // 显式配置的目录可能稍后才创建。
         let keep = match path.probe() {
             Ok(metadata) => metadata.is_dir(),
@@ -4327,7 +4319,7 @@ fn compilations(eff: &Effective) -> [Compilation; 2] {
             sources: std::iter::once(own[set])
                 .chain(added)
                 .map(|dir| CompiledDir {
-                    path: without_parent_dirs(source_path(eff, dir)),
+                    path: source_path(eff, dir),
                     links: Vec::new(),
                     filters: filters.clone(),
                 })
@@ -9354,7 +9346,7 @@ mod tests {
                     ),
                     (dir.join("app/src/test/java"), SourceRootKind::Test),
                     (dir.join("app/src/generated"), SourceRootKind::Main),
-                    (runner.join("../../app/src/late-test"), SourceRootKind::Test),
+                    (dir.join("app/src/late-test"), SourceRootKind::Test),
                 ],
                 "{tools}"
             );
@@ -9369,6 +9361,24 @@ mod tests {
             );
             std::fs::create_dir_all(dir.join("app/src/late-test")).unwrap();
             assert_eq!(source_roots(&eff)[3].path, dir.join("app/src/late-test"));
+            // `<module>../app</module>`：模块目录里有 `..`，约定的和生成的源码目录也不带
+            std::fs::create_dir_all(dir.join("app/target/generated-sources/api")).unwrap();
+            let eff = Effective {
+                dir: runner.join("../../app"),
+                ..Effective::default()
+            };
+            assert_eq!(
+                source_roots(&eff)
+                    .iter()
+                    .map(|root| root.path.as_path())
+                    .collect::<Vec<_>>(),
+                [
+                    "src/main/java",
+                    "src/test/java",
+                    "target/generated-sources/api"
+                ]
+                .map(|path| dir.join("app").join(path))
+            );
             let _ = std::fs::remove_dir_all(&dir);
         }
     }
