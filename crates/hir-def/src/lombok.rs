@@ -26,7 +26,8 @@ use syntax::{
 
 use crate::data::{
     ClassData, ClassKind, DelegateFilter, FieldConstant, FieldData, MethodData, Modifiers, Name,
-    ParamData, PathSegment, PrimitiveType, TypeParamData, TypeRef, Visibility, WildcardBound,
+    NullAnnotation, ParamData, PathSegment, PrimitiveType, TypeParamData, TypeRef, Visibility,
+    WildcardBound,
 };
 
 /// Lombok 的 `onX` / `onX_` 参数名映射到字节码里实际的注解元素名（去掉 Java 8+ 的尾随 `_`）。
@@ -626,6 +627,8 @@ pub struct LombokConfig {
     pub fluent: Option<bool>,
     /// `lombok.accessors.prefix`（`+=` 追加、`-=` 删除、`clear` 清空）
     pub prefixes: Vec<String>,
+    /// `lombok.copyableAnnotations`：在内置清单以外还要复制的注解
+    pub(crate) copyable_annotations: Vec<String>,
     /// `lombok.accessors.capitalization` (basic by default).
     pub(crate) capitalization: Capitalization,
     /// `lombok.getter.noIsPrefix`：boolean 字段的 getter、setter、wither 命名同普通字段
@@ -703,6 +706,7 @@ impl LombokConfig {
                     "lombok.accessors.chain" => self.chain = None,
                     "lombok.accessors.fluent" => self.fluent = None,
                     "lombok.accessors.prefix" => self.prefixes.clear(),
+                    "lombok.copyableannotations" => self.copyable_annotations.clear(),
                     "lombok.accessors.capitalization" => {
                         self.capitalization = Capitalization::Basic
                     }
@@ -743,6 +747,12 @@ impl LombokConfig {
                     }
                     _ => {} // Invalid enum values leave inherited configuration intact.
                 },
+                ("lombok.copyableannotations", '+') => {
+                    self.copyable_annotations.push(raw.to_owned())
+                }
+                ("lombok.copyableannotations", '-') => {
+                    self.copyable_annotations.retain(|a| a != raw)
+                }
                 ("lombok.accessors.prefix", '+') => {
                     if !self.prefixes.iter().any(|p| p == value) {
                         self.prefixes.push(value.to_owned());
@@ -2049,7 +2059,20 @@ pub(crate) fn apply(
         annotated_level(&class_ann, "Getter").or((is_data || is_value).then_some(Level::Public));
     let class_setter = annotated_level(&class_ann, "Setter").or(is_data.then_some(Level::Public));
     let class_with = annotated_level(&class_ann, "With");
-    let fields: Vec<(usize, FieldData)> = data.fields.iter().cloned().enumerate().collect();
+    // 生成的形参只带 Lombok 会复制的空值注解，`input` 里只留了这些。数组本身的注解在类型上，随类型复制
+    let copied = |annotations: &[SmolStr], ty: &TypeRef, written: NullAnnotation| match ty {
+        TypeRef::Array(_) => written,
+        _ => NullAnnotation::of(annotations.iter().map(SmolStr::as_str)),
+    };
+    let mut fields: Vec<(usize, FieldData)> = data.fields.iter().cloned().enumerate().collect();
+    for extra in &input.fields {
+        let field = &mut fields[extra.idx].1;
+        let nullness = copied(&extra.annotations, &field.ty, field.flags.null_annotation());
+        field
+            .flags
+            .remove(Modifiers::NULLABLE | Modifiers::NOT_NULL);
+        field.flags.insert_null_annotation(nullness);
+    }
     // 两个字段的访问器可以同名（`boolean isOn` 和 `String on` 的 `setOn`），先生成的那个算数：
     // Lombok 先处理类上的注解，再处理字段上的
     let passes = [false, true].into_iter();
@@ -2399,7 +2422,7 @@ pub(crate) fn apply(
                     singular: singular_of(list, &name),
                     name,
                     ty: p.ty.clone(),
-                    nullness: p.nullness,
+                    nullness: copied(list, &p.ty, p.nullness),
                     decl: m.decl,
                     default: false,
                 })
@@ -3851,6 +3874,75 @@ lombok.getter.noIsPrefix = true",
         let fields = class_of(text, "Fields");
         let names: Vec<_> = fields.fields.iter().map(|f| f.name.as_str()).collect();
         assert_eq!(names, ["key", "instance"]);
+    }
+
+    #[test]
+    fn generated_params_skip_validation_constraints() {
+        use crate::data::NullAnnotation::{NotNull, Nullable, Unknown};
+        const LOMBOK: &str = "@Setter @With @Builder @AllArgsConstructor";
+        let id_nullness = |imports: &str, annotation: &str, config: &super::LombokConfig| {
+            let text = format!(
+                "{imports} import lombok.*; {LOMBOK} class C {{ {annotation} String id; }}"
+            );
+            let root = CompilationUnit::parse(&text).tree();
+            let (tree, _) = crate::lower::lower_file_with(&root, || "C.java".into(), config);
+            let (c, builder) = (&tree.classes[0], &tree.classes[1]);
+            let params = [(c, "setId"), (c, "withId"), (c, "C"), (builder, "id")]
+                .map(|(class, method)| find(class, method).params[0].nullness);
+            assert!(params.iter().all(|p| *p == params[0]), "{params:?}: {text}");
+            (c.fields[0].flags.null_annotation(), params[0])
+        };
+        let mut config = super::LombokConfig::default();
+        const NOT_NULL: &str = "jakarta.validation.constraints.NotNull";
+        let single = format!("import {NOT_NULL};");
+        for (imports, annotation, expected) in [
+            ("", "@javax.validation.constraints.NotNull", Unknown),
+            (&single, "@NotNull(message = \"id\")", Unknown),
+            // The same import twice is legal Java
+            (&single.repeat(2), "@NotNull", Unknown),
+            (
+                "import jakarta.validation.constraints.*;",
+                "@NotNull",
+                Unknown,
+            ),
+            ("", "@org.jetbrains.annotations.NotNull", NotNull),
+            (
+                "import org.jetbrains.annotations.NotNull;",
+                "@NotNull",
+                NotNull,
+            ),
+            ("import org.jetbrains.annotations.*;", "@NotNull", NotNull),
+            (&single, "@NotNull @NonNull", NotNull),
+            ("import javax.annotation.*;", "@Nonnull", NotNull),
+        ] {
+            assert_eq!(
+                id_nullness(imports, annotation, &config),
+                (NotNull, expected),
+                "{annotation}"
+            );
+        }
+        let nullable = id_nullness("import javax.annotation.*;", "@Nullable", &config);
+        assert_eq!(nullable, (Nullable, Nullable));
+
+        config.apply_file(&format!("lombok.copyableAnnotations += {NOT_NULL}"));
+        assert_eq!(
+            id_nullness(&single, "@NotNull", &config),
+            (NotNull, NotNull)
+        );
+        config.apply_file(&format!("lombok.copyableAnnotations -= {NOT_NULL}"));
+        assert_eq!(
+            id_nullness(&single, "@NotNull", &config),
+            (NotNull, Unknown)
+        );
+
+        // The parameter of a handwritten constructor keeps the constraint, the builder's doesn't
+        let text =
+            "class C { @lombok.Builder C(@javax.validation.constraints.NotNull String id) {} }";
+        assert_eq!(find(&class_of(text, "C"), "C").params[0].nullness, NotNull);
+        assert_eq!(
+            find(&class_of(text, "CBuilder"), "id").params[0].nullness,
+            Unknown
+        );
     }
 
     #[test]

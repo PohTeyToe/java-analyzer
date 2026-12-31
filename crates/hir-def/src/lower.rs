@@ -18,7 +18,7 @@ use crate::data::{
     MethodData, Modifiers, ModuleDeclData, Name, NullAnnotation, ParamData, PathSegment,
     PrimitiveType, TypeParamData, TypeRef, WildcardBound,
 };
-use crate::lombok_constructors::Known;
+use crate::lombok_constructors::{copies_nullness, Known};
 
 /// 声明下标 → 语法节点。块的结尾也占一个下标（[`crate::data::LocalClass::scope_end`]），它不对应节点。
 #[derive(Clone, PartialEq, Eq, Debug, Default)]
@@ -497,6 +497,10 @@ impl Ctx<'_> {
 
         lombok.class = data.annotations.clone();
         lombok.retain(|annotation| {
+            if NullAnnotation::from_name(annotation) != NullAnnotation::Unknown {
+                let more = &self.lombok_config.copyable_annotations;
+                return copies_nullness(annotation, &self.imports, more);
+            }
             crate::lombok_constructors::may_be_lombok(annotation, decl, &self.imports)
                 && !crate::lombok_constructors::has_no_effect(annotation, decl, &self.imports)
         });

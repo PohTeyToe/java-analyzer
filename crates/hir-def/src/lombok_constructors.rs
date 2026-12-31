@@ -96,7 +96,7 @@ const ON_DEMAND: &[&str] = &[
     "org/springframework/beans/factory/annotation/Value",
 ];
 
-/// Lombok 当作 `@NonNull` 的 `@NotNull` 所在的包（1.18.20 到 1.18.48 的都算）。
+/// Lombok 当作 `@NonNull` 的 `@NotNull` 所在的包（1.18.20 到 1.18.48 的都算），也只有这些 `@NotNull` 会复制。
 const NOT_NULL_PACKAGES: &[&str] = &[
     "com/google/firebase/database/annotations",
     "com/sun/istack",
@@ -402,6 +402,30 @@ fn is_known_on_demand(segments: &[SmolStr], imports: &Imports<'_>) -> bool {
         found |= ON_DEMAND.contains(&format!("{package}/{name}").as_str());
     }
     found
+}
+
+/// Lombok 会不会把字段上的空值注解 `annotation` 复制到它生成的形参上。Bean Validation 等的 `@NotNull` 约束的是
+/// 整个对象，不是这个参数，写进 `lombok.copyableAnnotations`（`more`）才复制。
+pub(crate) fn copies_nullness(annotation: &str, imports: &Imports<'_>, more: &[String]) -> bool {
+    let (package, name) = annotation.rsplit_once('.').unwrap_or(("", annotation));
+    if name != "NotNull" {
+        return true;
+    }
+    let copied_from = |package: &str| {
+        NOT_NULL_PACKAGES.contains(&package)
+            || more.contains(&format!("{}.NotNull", package.replace('/', ".")))
+    };
+    if !package.is_empty() {
+        return copied_from(&package.replace('.', "/"));
+    }
+    if let Some(import) = imports.by_name().single.get(&SmolStr::new(name)) {
+        return import.is_some_and(|i| copied_from(&i.segments[..i.segments.len() - 1].join("/")));
+    }
+    copied_from(imports.package)
+        || imports
+            .all
+            .iter()
+            .any(|i| i.is_on_demand && !i.is_static && copied_from(&i.segments.join("/")))
 }
 
 /// `class` 或它的成员上的注解 `annotation`（`ClassData` 里的写法）会不会是 Lombok 的。不会的只有名字和 Lombok 的一样、
