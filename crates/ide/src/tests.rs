@@ -6269,6 +6269,22 @@ fn assist_extract_field_replace_all_occurrences() {
 }
 
 #[test]
+fn assist_remove_unused_keeps_initializer_statements_in_blocks() {
+    for source in [
+        "class Main { private int sp$0are = init(); int init() { return 1; } }",
+        "class Main { private static final Object sp$0are = new Object(); }",
+    ] {
+        assert!(
+            assist(&fixture(source), "remove_unused").is_none(),
+            "{source}"
+        );
+    }
+    let fx = fixture("class Main { void f() { Object sp$0are = new Object(); } }");
+    let text = assist(&fx, "remove_unused").unwrap();
+    assert!(text.contains("void f() { new Object(); }"), "{text}");
+}
+
+#[test]
 fn assist_remove_unused_parameter() {
     let fx = fixture(
         r#"
