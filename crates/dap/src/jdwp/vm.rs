@@ -65,6 +65,7 @@ mod cmd {
     pub const TR_FRAMES: (u8, u8) = (11, 6);
     pub const TR_FRAME_COUNT: (u8, u8) = (11, 7);
     pub const TR_SUSPEND_COUNT: (u8, u8) = (11, 12);
+    pub const TR_FORCE_EARLY_RETURN: (u8, u8) = (11, 14);
     pub const TR_IS_VIRTUAL: (u8, u8) = (11, 15);
     pub const AR_LENGTH: (u8, u8) = (13, 1);
     pub const AR_GET_VALUES: (u8, u8) = (13, 2);
@@ -423,21 +424,25 @@ impl Vm {
     // ---------------------------------------------------------------
 
     pub fn version(&self) -> anyhow::Result<String> {
+        self.version_info().map(|(description, _, _)| description)
+    }
+
+    pub(crate) fn version_info(&self) -> anyhow::Result<(String, String, String)> {
         let data = self.send(cmd::VM_VERSION, Vec::new())?;
         let mut r = Reader::new(&data, self.sizes);
         let description = r.string()?;
-        Ok(description.lines().next().unwrap_or_default().to_owned())
+        let _major = r.i32()?;
+        let _minor = r.i32()?;
+        Ok((
+            description.lines().next().unwrap_or_default().to_owned(),
+            r.string()?,
+            r.string()?,
+        ))
     }
 
     /// The JVM implementation name from VirtualMachine.Version, not the JDWP agent description.
     pub fn vm_name(&self) -> anyhow::Result<String> {
-        let data = self.send(cmd::VM_VERSION, Vec::new())?;
-        let mut r = Reader::new(&data, self.sizes);
-        let _description = r.string()?;
-        let _major = r.i32()?;
-        let _minor = r.i32()?;
-        let _version = r.string()?;
-        r.string()
+        self.version_info().map(|(_, _, name)| name)
     }
 
     /// 已加载的、签名完全相同的类：`(类型标签, 类型 ID, 状态)`。
@@ -730,6 +735,12 @@ impl Vm {
         let mut w = self.writer();
         w.object(thread).object(throwable);
         self.send(cmd::TR_STOP, w.finish()).map(drop)
+    }
+
+    pub fn force_early_return(&self, thread: u64, value: &Value) -> anyhow::Result<()> {
+        let mut w = self.writer();
+        w.object(thread).value(value);
+        self.send(cmd::TR_FORCE_EARLY_RETURN, w.finish()).map(drop)
     }
 
     pub fn thread_resume(&self, thread: u64) -> anyhow::Result<()> {
