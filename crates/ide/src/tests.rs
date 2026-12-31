@@ -2569,6 +2569,83 @@ fn record_explicit_accessor_protects_dispatch() {
 }
 
 #[test]
+fn annotation_value_references_include_only_its_unnamed_arguments() {
+    let fx = fixture(
+        r#"@interface A { String[] value() default {}; int n() default 0; }
+@interface B { String value(); }
+@A("first")
+@A({"x", "y"})
+@A(value = "named", n = 1)
+@A(n = 2)
+@A @A() @B("other")
+class Use { String[] get(A a) { return a.value(); } }"#,
+    );
+    assert_eq!(
+        reference_lines(&fx, "value() default", false),
+        [
+            r#"@A("first")"#,
+            r#"@A({"x", "y"})"#,
+            r#"@A(value = "named", n = 1)"#,
+            "class Use { String[] get(A a) { return a.value(); } }",
+        ]
+    );
+}
+
+#[test]
+fn rename_annotation_value_preserves_each_argument() {
+    let fx = fixture(
+        r#"//- /p/A.java
+package p;
+public @interface A { String[] val$0ue() default {}; int n() default 0; }
+//- /q/Use.java
+package q;
+@interface A { String value(); }
+@interface Wrapper { p.A value(); }
+@Wrapper(@p.A(/*keep*/ "inner")) @A("other")
+@p.A({"x", "y"}) @p.A({}) @p.A(value = "named", n = 1)
+@p.A(n = 2) @p.A @p.A()
+class Use { String[] get(p.A a) { return a.value(); } }
+"#,
+    );
+    let change =
+        crate::rename::rename(&fx.db, crate::WindowScope::All, position(&fx), "tags").unwrap();
+    let files = apply_change(&fx, &change);
+    assert!(files[0].1.contains("String[] tags()"));
+    assert_eq!(
+        files[1].1.trim(),
+        r#"package q;
+@interface A { String value(); }
+@interface Wrapper { p.A value(); }
+@Wrapper(@p.A(/*keep*/ tags = "inner")) @A("other")
+@p.A(tags = {"x", "y"}) @p.A(tags = {}) @p.A(tags = "named", n = 1)
+@p.A(n = 2) @p.A @p.A()
+class Use { String[] get(p.A a) { return a.tags(); } }"#
+    );
+}
+
+#[test]
+fn rename_annotation_value_to_and_from_named_arguments() {
+    let fx = fixture(
+        "@interface A { int name(); int n() default 0; } @A(name=1) @A(name=2,n=3) class C {}",
+    );
+    let change = crate::rename::rename(
+        &fx.db,
+        crate::WindowScope::All,
+        position_at(&fx, "name()"),
+        "value",
+    )
+    .unwrap();
+    assert!(apply_change(&fx, &change)[0]
+        .1
+        .contains("@A(value=1) @A(value=2,n=3)"));
+    let fx =
+        fixture("@interface A { int value(); } @interface B { A val$0ue(); } @B(@A(1)) class C {}");
+    let change =
+        crate::rename::rename(&fx.db, crate::WindowScope::All, position(&fx), "item").unwrap();
+    assert!(apply_change(&fx, &change)[0].1.contains("@B(item = @A(1))"));
+}
+
+#[test]
 fn rename_method_updates_overrides_and_callers() {
     let fx = fixture(
         r#"

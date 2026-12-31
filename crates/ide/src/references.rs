@@ -6,7 +6,7 @@ use ide_db::{
     search::{references_with_docs_in_file, ReferenceKind},
     spring_metadata::{source_metadata, PropertyDecl, PropertyMeta},
 };
-use syntax::TextRange;
+use syntax::{ast, AstNode, TextRange};
 
 use crate::{
     navigation::{definition_at, position_file},
@@ -302,6 +302,43 @@ fn written_setter_field(db: &dyn Db, def: &Definition) -> Option<Definition> {
     }))
 }
 
+/// An unnamed argument in `@A(expr)` refers to `A.value()`. Look up the annotation
+/// type first: there is no element name to search for or replace at the use site.
+pub(crate) fn implicit_annotation_values(
+    db: &dyn Db,
+    def: &Definition,
+    references: impl FnOnce(&Definition) -> Vec<ide_db::search::Reference>,
+) -> Vec<(FileId, TextRange)> {
+    let Definition::Method(method) = def else {
+        return Vec::new();
+    };
+    if !class_data(db, method.class).is_some_and(|data| {
+        data.kind == hir::ClassKind::Annotation
+            && data
+                .methods
+                .get(method.idx as usize)
+                .is_some_and(|m| m.name == "value" && m.params.is_empty())
+    }) {
+        return Vec::new();
+    }
+    references(&Definition::Class(method.class))
+        .into_iter()
+        .filter_map(|r| {
+            let file = base_db::source_file(db, r.file_id)?;
+            let root = base_db::parse(db, file).syntax_node();
+            let name = root
+                .covering_element(r.range)
+                .ancestors()
+                .find_map(ast::QualifiedName::cast)?;
+            let annotation = ast::Annotation::cast(name.syntax().parent()?)?;
+            let mut args = annotation.arg_list()?.args();
+            let arg = args.next()?;
+            (args.next().is_none() && arg.name_ref().is_none())
+                .then(|| (r.file_id, arg.syntax().text_range()))
+        })
+        .collect()
+}
+
 fn references_of(
     db: &dyn Db,
     window: WindowScope,
@@ -337,11 +374,15 @@ fn references_of(
         Definition::Class(_) => UsageKind::Type,
         _ => UsageKind::Unknown,
     };
+    let unnamed = implicit_annotation_values(db, def, |class| {
+        cache.references_with_docs(db, window, class, by_module)
+    });
     let injection_points = crate::beans::injection_points_of(db, def);
     for (file_id, range) in crate::endpoints::clients_of_method(db, window, def)
         .into_iter()
         .chain(crate::endpoints::servers_of_client(db, window, def))
         .chain(injection_points)
+        .chain(unnamed)
     {
         res.push(ReferenceItem {
             file_id,

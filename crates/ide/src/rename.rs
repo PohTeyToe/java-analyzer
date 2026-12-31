@@ -975,6 +975,17 @@ pub(crate) fn rename(
                 }
             }
             qualified = capture::method_rename(db, window, &family, &items, &old_name, new_name)?;
+            for (file_id, range) in
+                crate::references::implicit_annotation_values(db, &def, |class| {
+                    ide_db::search::find_references(db, window, class)
+                })
+            {
+                items.push((
+                    file_id,
+                    TextRange::empty(range.start()),
+                    format!("{new_name} = "),
+                ));
+            }
         }
         Definition::Class(class) => {
             add_declaration(&def, &mut items);
