@@ -852,6 +852,17 @@ pub(crate) fn rename(
     position: FilePosition,
     new_name: &str,
 ) -> Result<SourceChange, String> {
+    rename_with(db, window, position, new_name, true)
+}
+
+/// `check_capture` 为假：类的文件已经由客户端改名，有引用会指向别的类也照样返回修改。
+pub(crate) fn rename_with(
+    db: &dyn Db,
+    window: WindowScope,
+    position: FilePosition,
+    new_name: &str,
+    check_capture: bool,
+) -> Result<SourceChange, String> {
     if !is_valid_identifier(new_name) {
         return Err(base_db::tr!(
             "`{new_name}` 不是合法的 Java 标识符",
@@ -977,12 +988,15 @@ pub(crate) fn rename(
             qualified = capture::method_rename(db, window, &family, &items, &old_name, new_name)?;
         }
         Definition::Class(class) => {
-            add_declaration(&def, &mut items);
-            add_references(&def, &mut items);
             let data = class_data(db, *class).ok_or(base_db::trs!(
                 "找不到类的数据",
                 "Cannot find the class data"
             ))?;
+            if check_capture && data.outer.is_none() {
+                capture::check_class_rename(db, window, *class, &old_name, new_name)?;
+            }
+            add_declaration(&def, &mut items);
+            add_references(&def, &mut items);
             for (idx, ctor) in data.constructors() {
                 // 隐式构造器的声明位置就是类本身，不重复添加
                 if ctor.decl != data.decl {

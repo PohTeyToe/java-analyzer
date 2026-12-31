@@ -16,7 +16,7 @@ pub use hir_def::{
     class_in_file, class_in_origin, class_in_replaced_jar, class_in_scope, class_origin,
     class_source_file, classes_on, constructor_indices, decl_header, declare_text, direct_supers,
     direct_supers_from, edit_text, explicit_import_in_replaced_jar, field_named, file_scope,
-    has_copies, has_module_info_file, has_source_modules, has_versioned_copy,
+    file_type_binding, has_copies, has_module_info_file, has_source_modules, has_versioned_copy,
     imports_static_member, in_other_source_set, is_compact_source, is_on_earlier_platform,
     is_preferred_from, is_subclass_from, is_subclass_of, is_visible_from, item_tree,
     jdk_class_by_key, library_accessors, library_class_source, library_file_owner,
@@ -34,8 +34,8 @@ pub use hir_def::{
     AnnotationTargets, BinaryAnnotation, ClassData, ClassHeader, ClassId, ClassKey, ClassKind,
     ClassOrigin, FieldConstant, FieldData, FieldId, FieldRef, FileScope, GenericOwner, Import,
     ItemTree, MethodData, MethodId, MethodRef, Modifiers, ModuleDeclData, ModuleGraph, ModuleInfo,
-    Name, NullAnnotation, ParamData, Platform, PrimitiveType, TypeNs, TypeParamId, TypeRef,
-    TypeScope, Visibility,
+    Name, NullAnnotation, ParamData, Platform, PrimitiveType, TypeNs, TypeParamId, TypePriority,
+    TypeRef, TypeScope, Visibility,
 };
 pub use hir_ty::{
     all_fields, all_fields_matching, all_methods, all_methods_matching, all_super_tys, body_key,

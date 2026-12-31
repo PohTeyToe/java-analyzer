@@ -1315,6 +1315,19 @@ impl Analysis {
         })
     }
 
+    /// The client renames the file of a class regardless of the result: the edits for the
+    /// class even when [`Self::rename`] would refuse because of another class with the new name.
+    pub fn rename_with_file(
+        &self,
+        position: FilePosition,
+        new_name: &str,
+    ) -> Cancellable<Result<SourceChange, String>> {
+        self.with_db(|db| {
+            let change = rename::rename_with(db, self.scope, position, new_name, false)?;
+            self.own_change(db, change)
+        })
+    }
+
     /// 光标 / 选区处可用的代码操作。
     pub fn assists(&self, range: FileRange) -> Cancellable<Vec<Assist>> {
         self.with_db(|db| {

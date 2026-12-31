@@ -62,12 +62,12 @@ pub use crate::{
     },
     platform::{classes_on, is_on_earlier_platform, library_identity, Platform},
     resolver::{
-        borrowed_member_type, borrowed_qualified_type, borrowed_simple_type,
+        borrowed_member_type, borrowed_qualified_type, borrowed_simple_type, file_type_binding,
         local_class_declared_later, local_class_owner, lookup_class_in_scope, member_type,
         on_demand_import_candidates, own_member_type, resolve_import_class_visible,
         resolve_qualified_class, resolve_qualified_class_from, resolve_qualified_class_visible,
         resolve_simple_type, resolve_type_param, resolve_type_path, resolve_type_ref_to_class,
-        TypeNs, TypeScope,
+        TypeNs, TypePriority, TypeScope,
     },
     signatures::{
         class_at_decl, class_decls, class_header, class_header_by_key, constructor_indices,

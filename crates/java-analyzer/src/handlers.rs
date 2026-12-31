@@ -1936,7 +1936,7 @@ pub fn will_rename_files(
         };
         if let Ok(mut change) = snap
             .analysis
-            .rename(FilePosition { file_id, offset }, &new_stem)?
+            .rename_with_file(FilePosition { file_id, offset }, &new_stem)?
         {
             for (edited, edits) in &mut change.edits {
                 if let Some(removed) = removed_packages.get(edited) {

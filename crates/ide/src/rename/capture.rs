@@ -8,9 +8,10 @@
 
 use base_db::{Db, WindowScope};
 use hir::{
-    class_data, field_flags, inherited_field, is_subclass_of, is_subtype, resolve_simple_type,
-    ClassId, ClassKind, Definition, FieldId, InheritedField, LocalDef, Modifiers, Name, Platform,
-    Semantics, SourceFile, Ty, TypeNs, Visibility,
+    class_data, field_flags, inherited_field, is_subclass_of, is_subtype,
+    on_demand_import_candidates, resolve_simple_type, ClassId, ClassKind, Definition, FieldId,
+    InheritedField, LocalDef, Modifiers, Name, Platform, Semantics, SourceFile, Ty, TypeNs,
+    TypePriority, TypeScope, Visibility,
 };
 use ide_db::{
     diamond::find_diamond_anonymous,
@@ -93,6 +94,125 @@ struct FieldUse<'a, 'db> {
     field: FieldId,
     /// 静态导入的字段为 `None`
     owner: Option<Owner>,
+}
+
+/// 文件里的顶层声明和单类型导入优先于同包类型，后者又优先于按需导入（含 java.lang.*）。
+/// 两个名字合并后，只有优先级较高的简单名引用还能指向原来的类。两个按需导入则都有歧义。
+/// 引用外面的类体里叫新名字的成员类型（含继承来的）、局部类和类型参数又优先于文件里的。
+pub(super) fn check_class_rename(
+    db: &dyn Db,
+    window: WindowScope,
+    class: ClassId,
+    old_name: &str,
+    new_name: &str,
+) -> Result<(), String> {
+    let sema = Semantics::new(db);
+    // 类不能和外层的类同名
+    let decl = hir::class_decl_file(db, class).and_then(|file| {
+        let root = base_db::parse(db, file).syntax_node();
+        root.children()
+            .filter_map(ast::TypeDecl::cast)
+            .find(|decl| decl.name().is_some_and(|name| name.text() == old_name))
+    });
+    let mut nested = decl.iter().flat_map(|decl| decl.syntax().descendants());
+    if nested.any(|node| {
+        ast::TypeDecl::cast(node)
+            .and_then(|decl| decl.name())
+            .is_some_and(|name| name.text() == new_name)
+    }) {
+        return Err(captured_error(new_name));
+    }
+    let names = [Name::new(old_name), Name::new(new_name)];
+    for file in ide_db::search::files_naming(db, &names) {
+        if !window.has_file(db, file.file_id(db)) {
+            continue;
+        }
+        let Some((target, old)) = hir::file_type_binding(db, file, old_name) else {
+            continue;
+        };
+        if target != class {
+            continue;
+        }
+        let other = hir::file_type_binding(db, file, new_name);
+        let new = other.map(|(_, priority)| priority);
+        if old == TypePriority::Explicit && new == Some(TypePriority::Explicit) {
+            return Err(captured_error(new_name));
+        }
+        // 几个按需导入都带进了新名字：现在谁也不用它，改名后按需导入的引用也有歧义
+        let ambiguous = || on_demand_import_candidates(db, file, new_name).len() > 1;
+        let old_loses = match new {
+            Some(new) => old <= new,
+            None => old <= TypePriority::OnDemand && ambiguous(),
+        };
+        let other = other.filter(|(_, new)| *new <= old).map(|(other, _)| other);
+        let mut searched = vec![old_name];
+        searched.extend(other.map(|_| new_name));
+        for reference in references_named(db, file, &searched) {
+            let name = reference.text();
+            let losing = match other {
+                _ if name == old_name => class,
+                Some(other) if name == new_name => other,
+                _ => continue,
+            };
+            if !simple_type_reference(&reference)
+                || losing == class && !old_loses && !hidden_at(&sema, file, &reference, new_name)
+            {
+                continue;
+            }
+            let found = match sema.classify_name_ref(file, &reference) {
+                Some(Definition::Class(id)) => id,
+                Some(Definition::Method(m)) if super::is_constructor(db, m) => m.class,
+                _ => continue,
+            };
+            if found == losing {
+                return Err(captured_error(new_name));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// 文件里叫 `names` 之一的引用。有转义的或者不是 ASCII 的文件逐个节点找，其余的按文本找。
+fn references_named(db: &dyn Db, file: SourceFile, names: &[&str]) -> Vec<ast::NameRef> {
+    let root = base_db::parse(db, file).syntax_node();
+    let text = file.text(db);
+    if !text.is_ascii() || text.contains("\\u") {
+        return root.descendants().filter_map(ast::NameRef::cast).collect();
+    }
+    let found = names.iter().flat_map(|name| text.match_indices(name));
+    let tokens = found.filter_map(|(at, _)| {
+        let at = TextSize::try_from(at).ok()?;
+        root.token_at_offset(at).right_biased()
+    });
+    tokens
+        .filter_map(|token| ast::NameRef::cast(token.parent()?))
+        .collect()
+}
+
+/// 引用处的类体、方法里有没有叫 `name` 的类型，不看文件里的。
+fn hidden_at(sema: &Semantics, file: SourceFile, reference: &ast::NameRef, name: &str) -> bool {
+    let scope = sema.type_scope(file, reference.syntax());
+    let within = TypeScope {
+        file: None,
+        ..scope
+    };
+    scope.class.is_some() && resolve_simple_type(sema.db, &within, name).is_some()
+}
+
+fn simple_type_reference(reference: &ast::NameRef) -> bool {
+    reference
+        .syntax()
+        .parent()
+        .is_some_and(|node| match node.kind() {
+            SyntaxKind::NAME_EXPR => true,
+            SyntaxKind::CLASS_TYPE => {
+                ast::ClassType::cast(node).is_some_and(|ty| ty.qualifier().is_none())
+            }
+            SyntaxKind::QUALIFIED_NAME => {
+                ast::QualifiedName::cast(node).is_some_and(|q| q.qualifier().is_none())
+            }
+            _ => false,
+        })
 }
 
 /// 把 `field` 改名为 `new_name` 时要加限定的引用：对它自己的，以及它的类体里对别的同名

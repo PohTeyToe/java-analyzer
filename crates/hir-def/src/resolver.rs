@@ -428,7 +428,7 @@ fn resolve_simple_type_with(
     }
 
     if let Some(file) = scope.file {
-        if let Some(found) = resolve_in_file(db, file, name, &mut stray) {
+        if let Some((found, _)) = resolve_in_file(db, file, name, &mut stray) {
             return Some(TypeNs::Class(found));
         }
     } else if scope.class.is_none() {
@@ -436,6 +436,24 @@ fn resolve_simple_type_with(
             .map(TypeNs::Class);
     }
     stray.map(TypeNs::Class)
+}
+
+/// 文件作用域中简单类型名的优先级，由低到高。顶层声明与单类型导入不能同名。
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
+pub enum TypePriority {
+    Module,
+    OnDemand,
+    Package,
+    Explicit,
+}
+
+/// 改名时，比较两个原本不同的简单名在同一文件里的优先级。不算不可见的候选。
+pub fn file_type_binding(
+    db: &dyn Db,
+    file: SourceFile,
+    name: &str,
+) -> Option<(ClassId, TypePriority)> {
+    resolve_in_file(db, file, name, &mut None)
 }
 
 /// 按文件的 import、所在的包、`java.lang` 和模块导入解析简单类名。
@@ -448,7 +466,7 @@ fn resolve_in_file(
     file: SourceFile,
     name: &str,
     stray: &mut Option<ClassId>,
-) -> Option<ClassId> {
+) -> Option<(ClassId, TypePriority)> {
     let scope = file_scope(db, file);
 
     for import in scope.imports().iter().filter(|i| !i.is_on_demand) {
@@ -470,8 +488,8 @@ fn resolve_in_file(
             } else {
                 resolve_import_class_visible(db, file, &import.segments)
             };
-            if found.is_some() {
-                return found;
+            if let Some(found) = found {
+                return Some((found, TypePriority::Explicit));
             }
         }
     }
@@ -479,7 +497,7 @@ fn resolve_in_file(
     // 紧凑源文件的隐式类不能按名字引用
     let implicit = |flags: crate::Modifiers| flags.contains(crate::Modifiers::IMPLICIT_CLASS);
     if let Some((_, binary_name)) = scope.top_level().find(|(n, _)| *n == name) {
-        return Some(class_in_file(db, file, binary_name));
+        return Some((class_in_file(db, file, binary_name), TypePriority::Explicit));
     }
 
     let in_package = if scope.package().is_empty() {
@@ -490,12 +508,12 @@ fn resolve_in_file(
     if let Some(found) = lookup_class_from(db, Some(file), &in_package)
         .filter(|found| class_header(db, *found).is_none_or(|data| !implicit(data.flags)))
     {
-        return Some(found);
+        return Some((found, TypePriority::Package));
     }
 
     let (candidates, strays) = on_demand_imports(db, file, name);
     match candidates.as_slice() {
-        [single] => return Some(*single),
+        [single] => return Some((*single, TypePriority::OnDemand)),
         [] => {}
         _ => return None,
     }
@@ -505,7 +523,7 @@ fn resolve_in_file(
 
     // 模块导入的优先级最低；两个模块导入带进同名的类时有歧义，不选
     match crate::modules::module_import_candidates(db, file, name).as_slice() {
-        [single] => Some(*single),
+        [single] => Some((*single, TypePriority::Module)),
         _ => None,
     }
 }

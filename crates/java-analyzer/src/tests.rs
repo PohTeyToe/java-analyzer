@@ -780,6 +780,37 @@ fn will_rename_files_edits_even_with_fully_qualified_references() {
     client.shutdown();
 }
 
+/// The client renames the file even when the class rename would be refused.
+#[test]
+fn renaming_a_file_renames_its_class_even_if_a_reference_is_captured() {
+    const USE: &str = "package app;\n\nimport other.Target;\n\nclass Use {\n    Old old;\n    Target target;\n}\n";
+    let project = TempProject::new(&[
+        ("java-analyzer.toml", MANUAL_CONFIG),
+        ("src/app/Old.java", "package app;\n\npublic class Old {}\n"),
+        ("src/app/Use.java", USE),
+        (
+            "src/other/Target.java",
+            "package other;\n\npublic class Target {}\n",
+        ),
+    ]);
+    let mut client = Client::start(&project.root, json!({}));
+    let url = project.url("src/app/Use.java");
+    client.open(&url, USE);
+    let params =
+        json!({ "textDocument": { "uri": url }, "position": position_of(USE, "Old old", 0, 1) });
+    request_until_found(&mut client, "textDocument/definition", &params);
+    let old_url = project.url("src/app/Old.java");
+    let edit = client.request_raw(
+        "workspace/willRenameFiles",
+        json!({ "files": [{ "oldUri": old_url, "newUri": project.url("src/app/Target.java") }] }),
+    );
+    for file in [&old_url, &url] {
+        let edits = edit["changes"][file.as_str()].as_array();
+        assert_eq!(edits.map(Vec::len), Some(1), "{edit}");
+    }
+    client.shutdown();
+}
+
 #[test]
 fn escaped_pair_definition_uses_raw_source_range() {
     let text = r"class Main { int \uD801\uDC00x; int get() { return 𐐀x; } }";

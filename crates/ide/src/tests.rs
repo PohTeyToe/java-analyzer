@@ -3392,6 +3392,86 @@ fn java_identifiers_use_java_categories_for_rename_targets() {
 }
 
 #[test]
+fn rename_class_rejects_capture_by_and_of_imported_types() {
+    for usage in [
+        "package p; import q.Target; class Use { Old x; }",
+        "package p; import q.Target; class Use { int x = Old.id(); }",
+        "package p; import q.*; class Use { Target x; }",
+        "package p; import q.*; class Use { Object x = new Target(); }",
+        "package r; import p.Old; import q.Target; class Use {}",
+        "package r; import p.Old; import q.*; class Use { Target x; }",
+        "package r; import p.*; import q.*; class Use { Target x; }",
+        "package r; import p.*; import q.*; class Use { Old x; }",
+        "package q; import p.Old; class Use { Target x; }",
+        "package r; import p.*; import q.*; import s.*; class Use { Old x; }",
+        "package r; import p.Old; class Use { static class Target {} Old x; }",
+        "package r; import p.Old; class Use extends Base { Old x; }",
+        "package r; import p.Old; class Use<Target> { Old x; }",
+        "package r; import p.Old; class Use { void f() { class Target {} Old x; } }",
+    ] {
+        let fx = fixture(&format!(
+            "//- /p/Old.java\npackage p; public class O$0ld {{ public static int id() {{ return 1; }} }}\n\
+             //- /q/Target.java\npackage q; public class Target {{}}\n\
+             //- /s/Target.java\npackage s; public class Target {{}}\n\
+             //- /r/Base.java\npackage r; class Base {{ static class Target {{}} }}\n\
+             //- /Use.java\n{usage}\n"
+        ));
+        assert!(
+            crate::rename::rename(&fx.db, crate::WindowScope::All, position(&fx), "Target")
+                .is_err(),
+            "{usage}"
+        );
+    }
+    let fx = fixture("class O$0ld { static class Target {} }");
+    assert!(
+        crate::rename::rename(&fx.db, crate::WindowScope::All, position(&fx), "Target").is_err()
+    );
+    let fx = fixture("class O$0ld {} class Use { String text; }");
+    assert!(
+        crate::rename::rename(&fx.db, crate::WindowScope::All, position(&fx), "String").is_err()
+    );
+}
+
+#[test]
+fn rename_class_keeps_unaffected_type_names() {
+    let fx = fixture(
+        r#"
+//- /p/Old.java
+package p;
+public class O$0ld {}
+//- /p/Use.java
+package p;
+import q.Target;
+class Use { p.Old x; Target y; }
+//- /p/Other.java
+package p;
+import q.*;
+class Other<Target> { p.Old x; Target y; q.Target z; }
+//- /q/Target.java
+package q;
+public class Target {}
+//- /r/Unrelated.java
+package r;
+import q.*;
+class Unrelated { Target x; }
+//- /r/Hidden.java
+package r;
+import p.Old;
+class Hidden { Old x; class In { class Target {} Target y; } void f() { Old z; class Target {} } }
+"#,
+    );
+    let change =
+        crate::rename::rename(&fx.db, crate::WindowScope::All, position(&fx), "Target").unwrap();
+    let files = apply_change(&fx, &change);
+    assert!(files
+        .iter()
+        .any(|(_, text)| text.contains("p.Target x; Target y;")));
+    assert!(files
+        .iter()
+        .any(|(_, text)| text.contains("p.Target x; Target y; q.Target z;")));
+}
+
+#[test]
 fn rename_class_renames_constructor_and_file() {
     let fx = fixture(
         r#"
