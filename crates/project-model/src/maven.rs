@@ -1386,8 +1386,8 @@ fn merge_profile_deps(deps: &mut Vec<RawDep>, start: usize) {
     }
 }
 
-/// `deps[..own]` 是依赖库自己的 POM 里的声明，后面是继承来的，`raw` 是它们没插值的原文。同一个依赖
-/// 声明了几次时和 Maven 一样只留最后一次，放在第一次的位置。继承来的重复 Maven 3 和 Maven 4
+/// `deps[..own]` 是当前 POM 自己的声明，后面是继承来的，`raw` 是它们没插值的原文。同一个依赖
+/// 声明了几次时和 Maven 3 一样只留最后一次，放在第一次的位置。继承来的重复 Maven 3 和 Maven 4
 /// 取的不同，照旧取第一个；可能还有别的声明是同一个依赖时（见 [`merge_profile_deps`]）、
 /// 或者有一次声明的值和 Maven 读到的不一样时也是。
 fn keep_last_declarations(deps: &mut Vec<RawDep>, raw: &[RawDep], own: usize) {
@@ -3367,7 +3367,7 @@ impl Resolver<'_> {
             .map(|dep| interpolate_dep(dep, &eff.properties))
             .collect();
         // Maven 也是先去掉重复的声明，再检查 POM 是否有效
-        if role == PomRole::Descriptor && !raw.profile_deps {
+        if !raw.profile_deps && local_keys.len() < raw.deps.len() {
             keep_last_declarations(&mut eff.deps, &eff.raw_deps, raw.deps.len());
         }
         // 工程自己的 POM 无效时 Maven 直接失败，这里照常尽量解析；只看本地仓库里的
@@ -9675,6 +9675,49 @@ mod tests {
         let tests = Some("tool-1-tests.jar");
         assert_eq!(found("test-jar", "", tests), (true, 1));
         assert_eq!(found("test-jar", "", Some("tool-1.jar")), (false, 0));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // Maven 3 keeps the last declaration at the first one's position, including
+    // when another module depends on the module that declared it.
+    #[test]
+    fn repeated_module_dependency_uses_the_last_declaration() {
+        let dir = temp_dir("repeated-module-dependency");
+        let repo = dir.join("repo");
+        install(&repo, "lib", &dep("helper", ""));
+        install_version(&repo, "lib", "2", "");
+        install(&repo, "helper", "");
+        install(&repo, "other", "");
+        let first = with_version(dep("lib", ""), "2");
+        let core = dir.join("core/pom.xml");
+        let app = dir.join("app/pom.xml");
+        write(
+            &core,
+            &pom("g", "core", &(first + &dep("other", "") + &dep("lib", ""))),
+        );
+        write(&app, &pom("g", "app", &dep("core", "")));
+
+        let (import, missing) = import_once(&[core, app], &repo, None);
+        assert!(missing.is_empty(), "{missing:?}");
+        assert_eq!(import.modules.len(), 2);
+        for module in &import.modules {
+            let libs: Vec<_> = module
+                .dependencies
+                .iter()
+                .filter_map(|dep| match dep.target {
+                    DependencyTarget::Library(id) if dep.scope == Scope::Compile => {
+                        Some(import.libraries[id.0 as usize].name.as_str())
+                    }
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(
+                libs,
+                ["g:lib:1", "g:helper:1", "g:other:1"],
+                "{}",
+                module.name
+            );
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 
