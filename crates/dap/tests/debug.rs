@@ -4976,12 +4976,92 @@ fn function_breakpoint_survives_class_redefinition() {
     std::fs::remove_dir_all(&dir).ok();
 }
 
+/// 旧方法的局部变量读不到时，监视和赋值不能悄悄换成同名的字段。
+#[test]
+fn obsolete_frame_does_not_read_a_field_for_a_local() {
+    let jdk = require_jdk!();
+    let dir = temp_dir("hotswap-shadow");
+    let source = dir.join("src/Item.java");
+    let text = r#"public class Item {
+    int price = 1;
+    static int rate = 3;
+    int total(int price) {
+        return price * rate;
+    }
+    int twice(int value) {
+        return value * 2;
+    }
+    public static void main(String[] args) {
+        Item item = new Item();
+        System.out.println(item.total(10) + ":" + item.price);
+    }
+}"#;
+    write(&source, text);
+    let out = dir.join("out");
+    javac(&jdk, &out, &[&source]);
+    let mut client = Client::start();
+    client.request(
+        "launch",
+        json!({
+            "mainClass": "Item", "projectRoot": dir, "classPaths": [out], "javaExec": java(&jdk),
+        }),
+    );
+    client.wait_event("initialized");
+    client.request(
+        "setBreakpoints",
+        json!({"source": {"path": source}, "breakpoints": [{"line": 5}]}),
+    );
+    client.request("configurationDone", json!({}));
+    let thread = client.wait_stopped("breakpoint");
+    let (frame, _, _, _) = client.top_frame(thread);
+    assert_eq!(client.evaluate(frame, "price"), "10");
+
+    std::thread::sleep(Duration::from_millis(50));
+    write(&source, &text.replace("price * rate", "price * rate + 1"));
+    javac(&jdk, &out, &[&source]);
+    let result = client.request("redefineClasses", json!({}));
+    assert_eq!(result["classes"][0]["status"], "redefined", "{result}");
+    let (frame, name, _, _) = client.top_frame(thread);
+    assert_eq!(name, "Item <obsolete>");
+    for expression in [
+        "price",
+        "price = 77",
+        "twice(price)",
+        "java.util.Arrays.asList(1).stream().map(x -> x + price).count()",
+    ] {
+        let reply = client.response(
+            "evaluate",
+            json!({"expression": expression, "frameId": frame, "context": "repl"}),
+        );
+        assert_eq!(reply["success"], false, "{expression}: {reply}");
+        let message = reply["message"].as_str().unwrap();
+        assert!(message.contains("this.price"), "{expression}: {message}");
+    }
+    assert_eq!(client.evaluate(frame, "this.price"), "1");
+    assert_eq!(client.evaluate(frame, "Item.rate"), "3");
+    assert_eq!(client.evaluate(frame, "twice(4)"), "8");
+    let scopes = client.request("scopes", json!({"frameId": frame}));
+    let reply = client.response(
+        "setVariable",
+        json!({
+            "variablesReference": scopes["scopes"][0]["variablesReference"],
+            "name": "price", "value": "9",
+        }),
+    );
+    let message = reply["message"].as_str().unwrap();
+    assert!(message.contains("obsolete"), "{message}");
+    client.request("continue", json!({"threadId": thread}));
+    client.wait_output("30:1");
+    client.finish();
+    std::fs::remove_dir_all(&dir).ok();
+}
+
 #[test]
 fn redefine_changed_classes() {
     let jdk = require_jdk!();
     let dir = temp_dir("hotswap");
     let source = dir.join("src/demo/Hot.java");
-    write(&source, &hot_source(r#""old " + n"#, ""));
+    write(&source, &hot_source(r#""old " + (n + 1)"#, ""));
     let out = dir.join("out");
     javac(&jdk, &out, &[&source]);
 
@@ -5002,7 +5082,10 @@ fn redefine_changed_classes() {
     );
     client.request("configurationDone", json!({}));
     let thread = client.wait_stopped("breakpoint");
-    assert_eq!(client.top_frame(thread).1, "demo.Hot.value");
+    let (old, name, _, _) = client.top_frame(thread);
+    assert_eq!(name, "demo.Hot.value");
+    let scopes = client.request("scopes", json!({"frameId":old}));
+    let reference = scopes["scopes"][0]["variablesReference"].as_i64().unwrap();
     // 断点在类加载时生效的事件已经发过了
     client.wait_event("breakpoint");
 
@@ -5018,6 +5101,21 @@ fn redefine_changed_classes() {
     let changed = client.wait_event("breakpoint");
     assert_eq!(changed["breakpoint"]["verified"], json!(true), "{changed}");
     assert_eq!(changed["breakpoint"]["line"], json!(12), "{changed}");
+
+    // 当前调用还在旧方法里。替换后重新展开它的栈和局部变量，再单步返回调用方。
+    let stack = client.request("stackTrace", json!({"threadId": thread}));
+    let top = &stack["stackFrames"][0];
+    let locals = client.locals(top["id"].as_i64().unwrap());
+    assert!(locals[0].1.contains("obsolete"), "{locals:?}");
+    assert_eq!(client.variables(reference), locals);
+    assert_eq!(client.locals(old), locals);
+    assert_eq!(top["name"], "demo.Hot <obsolete>");
+    assert_eq!(top["line"], 0);
+    assert!(top.get("source").is_none());
+    assert_eq!(stack["stackFrames"][1]["name"], "demo.Hot.main");
+    client.request("stepOut", json!({"threadId": thread}));
+    let thread = client.wait_stopped("step");
+    assert_eq!(client.top_frame(thread).1, "demo.Hot.main");
 
     client.request("continue", json!({"threadId": thread}));
     let thread = client.wait_stopped("breakpoint");

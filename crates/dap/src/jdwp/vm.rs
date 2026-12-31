@@ -362,12 +362,19 @@ pub struct EventSet {
 /// `(类, 方法)`
 type MethodKey = (u64, u64);
 
+/// 热替换后还在执行的旧方法没有可用的 ID。把 0 发回去查方法信息会让 HotSpot 退出。
+fn method_key(class: u64, method: u64) -> Result<MethodKey, super::JdwpError> {
+    (method != 0)
+        .then_some((class, method))
+        .ok_or(super::JdwpError(error_code::ABSENT_INFORMATION))
+}
+
 /// 一个已连接的目标 JVM。只在会话线程上使用，缓存用 `RefCell`。
 pub struct Vm {
     conn: Arc<Connection>,
     pub sizes: IdSizes,
     classes: RefCell<HashMap<u64, ClassInfo>>,
-    line_tables: RefCell<HashMap<(u64, u64), Rc<LineTable>>>,
+    line_tables: RefCell<HashMap<MethodKey, Rc<LineTable>>>,
     variable_tables: RefCell<HashMap<MethodKey, Rc<Vec<Variable>>>>,
     /// 线程是不是虚拟线程：线程创建后不会变，问过一次就记下
     virtual_threads: RefCell<HashMap<u64, bool>>,
@@ -865,7 +872,9 @@ impl Vm {
                         wants.push(Want::Methods(class));
                     }
                 }
-                let method = (class, location.method);
+                let Ok(method) = method_key(class, location.method) else {
+                    continue;
+                };
                 if seen_methods.insert(method) && !line_tables.contains_key(&method) {
                     wants.push(Want::LineTable(method));
                 }
@@ -1014,6 +1023,7 @@ impl Vm {
     }
 
     pub fn method(&self, class: u64, method: u64) -> anyhow::Result<Option<MethodInfo>> {
+        method_key(class, method)?;
         Ok(self
             .methods(class)?
             .iter()
@@ -1355,7 +1365,8 @@ impl Vm {
         method: u64,
         empty_on_error: bool,
     ) -> anyhow::Result<Rc<LineTable>> {
-        if let Some(table) = self.line_tables.borrow().get(&(class, method)) {
+        let key = method_key(class, method)?;
+        if let Some(table) = self.line_tables.borrow().get(&key) {
             return Ok(table.clone());
         }
         let mut w = self.writer();
@@ -1402,7 +1413,8 @@ impl Vm {
 
     /// 局部变量表。编译时没有 `-g`（或 `-g:vars`）时返回 `ABSENT_INFORMATION` 错误。
     pub fn variable_table(&self, class: u64, method: u64) -> anyhow::Result<Rc<Vec<Variable>>> {
-        if let Some(table) = self.variable_tables.borrow().get(&(class, method)) {
+        let key = method_key(class, method)?;
+        if let Some(table) = self.variable_tables.borrow().get(&key) {
             return Ok(table.clone());
         }
         let mut w = self.writer();
@@ -1422,9 +1434,7 @@ impl Vm {
             });
         }
         let vars = Rc::new(vars);
-        self.variable_tables
-            .borrow_mut()
-            .insert((class, method), vars.clone());
+        self.variable_tables.borrow_mut().insert(key, vars.clone());
         Ok(vars)
     }
 
@@ -1434,6 +1444,7 @@ impl Vm {
         class: u64,
         method: u64,
     ) -> anyhow::Result<Vec<(u64, i32, String)>> {
+        method_key(class, method)?;
         let mut w = self.writer();
         w.ref_type(class).method(method);
         let data = self.send(cmd::M_VARIABLE_TABLE_WITH_GENERIC, w.finish())?;
