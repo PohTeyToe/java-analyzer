@@ -1229,7 +1229,8 @@ impl Analysis {
         members: &[HierarchyChoice],
     ) -> Cancellable<Result<SourceChange, Vec<String>>> {
         self.with_db(|db| {
-            let change = hierarchy_refactor::pull_up_edit(db, position, target, members)?;
+            let change =
+                hierarchy_refactor::pull_up_edit(db, self.scope, position, target, members)?;
             self.own_change(db, change).map_err(|m| vec![m])
         })
     }

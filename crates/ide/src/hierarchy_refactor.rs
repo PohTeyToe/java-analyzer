@@ -920,8 +920,78 @@ pub(crate) fn target_id(db: &dyn Db, class: ClassId) -> String {
         .unwrap_or_default()
 }
 
+/// A declaration in another branch can become an override only after the move.
+/// Compare resolved parameter types, so an unrelated overload remains legal.
+fn check_new_overrides(
+    db: &dyn Db,
+    window: WindowScope,
+    target: ClassId,
+    moving: &[(Member, bool)],
+) -> Result<(), Vec<String>> {
+    use hir::{MethodId, Platform, Ty, Visibility};
+    use ide_db::overrides::visibility_rank;
+
+    let subclasses = source_subclasses(db, window, target);
+    for method in moving.iter().filter_map(|(member, _)| member.method) {
+        let sig = hir::method_sig(db, method);
+        let Some(data) = &sig.data else { continue };
+        if sig.params.iter().any(Ty::contains_unknown) {
+            continue;
+        }
+        // make_protected promotes private members when moving them.
+        let visibility = match data.flags.visibility() {
+            Visibility::Private => Visibility::Protected,
+            other => other,
+        };
+        for &class in &subclasses {
+            let candidates = hir::methods_named(db, class, &data.name);
+            if candidates.is_empty()
+                || hir::is_subclass_of(db, class, method.class)
+                || (visibility == Visibility::Package
+                    && !hir::is_accessible(db, data.flags, target, Some(class)))
+            {
+                continue;
+            }
+            for idx in candidates {
+                let other = hir::method_sig(db, MethodId { class, idx });
+                let Some(candidate) = &other.data else {
+                    continue;
+                };
+                if candidate.is_constructor || other.params != sig.params {
+                    continue;
+                }
+                let platform = Platform::of_class(db, class);
+                if data.flags.is_final()
+                    || data.flags.is_static() != candidate.flags.is_static()
+                    || visibility_rank(candidate.flags.visibility()) < visibility_rank(visibility)
+                    || (!sig.ret.mentions_params_where(&|_| true)
+                        && !ide_diagnostics::return_type_compatible(
+                            db, platform, &other.ret, &sig.ret, true,
+                        ))
+                    || ide_diagnostics::wider_checked_exception(
+                        db,
+                        platform,
+                        &other.throws,
+                        &sig.throws,
+                    )
+                    .is_some()
+                {
+                    return Err(fail(base_db::tr!(
+                        "上移后，`{}` 中的 `{}` 与上移的方法不兼容",
+                        "After pulling up, `{}` would have an incompatible declaration of `{}`",
+                        target_id(db, class),
+                        data.name
+                    )));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 pub(crate) fn pull_up_edit(
     db: &dyn Db,
+    window: WindowScope,
     position: FilePosition,
     destination: &str,
     choices: &[HierarchyChoice],
@@ -1045,6 +1115,9 @@ pub(crate) fn pull_up_edit(
         }
     }
     moving.sort_by_key(|(member, _)| member.decl.syntax().text_range().start());
+    if !interface && moving.iter().any(|(member, _)| member.method.is_some()) {
+        check_new_overrides(db, window, target_class, &moving)?;
+    }
 
     let mut edits = Edits::default();
     let mut prepared = Vec::new();
@@ -1342,6 +1415,57 @@ fn uses_left_behind(
         .map(|p| p.member.decl.syntax().text_range())
         .collect();
     let mut warnings = Vec::new();
+    // The other direction: a copy can lose access to what its body uses, if that is private or
+    // package-private. Protected access is inherited, so the subclass keeps it.
+    // Report each reference in the original source once, even for several copies.
+    for member in prepared.iter().map(|p| &p.member) {
+        let copies: Vec<ClassId> = targets
+            .iter()
+            .copied()
+            .filter(|&target| !class_has_member(db, target, member))
+            .collect();
+        for name in member
+            .decl
+            .syntax()
+            .descendants()
+            .filter_map(ast::NameRef::cast)
+        {
+            let Some(def) = sema.classify_name_ref(source.file, &name) else {
+                continue;
+            };
+            let declaring = match def {
+                Definition::Field(_) | Definition::Method(_) => def.container_class(),
+                Definition::Class(class) => def.container_class().or(Some(class)),
+                _ => None,
+            };
+            let Some(declaring) = declaring else {
+                continue;
+            };
+            let moves_too = def.source(db).is_some_and(|decl| {
+                decl.file == source.file && moved.iter().any(|r| r.contains_range(decl.focus_range))
+            });
+            let flags = ide_db::definition_flags(db, &def);
+            if moves_too
+                || flags.visibility() == hir::Visibility::Protected
+                || copies
+                    .iter()
+                    .all(|&target| hir::is_accessible(db, flags, declaring, Some(target)))
+            {
+                continue;
+            }
+            warnings.push(HierarchyWarning {
+                message: base_db::tr!(
+                    "下移后子类无法访问 `{}`",
+                    "`{}` is not accessible from the subclass after pushing down",
+                    name.text()
+                ),
+                location: FileRange {
+                    file_id: source_file,
+                    range: name.syntax().text_range(),
+                },
+            });
+        }
+    }
     for prepared_member in prepared.iter().filter(|p| !p.make_abstract) {
         let member = &prepared_member.member;
         let name = match &member.decl {

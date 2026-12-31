@@ -2721,9 +2721,13 @@ pub(super) fn pull_up_method(ctx: &AssistCtx<'_>, out: &mut Vec<Assist>) {
             id: handle.clone(),
             make_abstract: false,
         };
-        let Ok(change) =
-            crate::hierarchy_refactor::pull_up_edit(db, position, &destination, &[choice])
-        else {
+        let Ok(change) = crate::hierarchy_refactor::pull_up_edit(
+            db,
+            ctx.window,
+            position,
+            &destination,
+            &[choice],
+        ) else {
             continue;
         };
         if change.is_empty() {

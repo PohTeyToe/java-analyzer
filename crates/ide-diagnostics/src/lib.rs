@@ -25,6 +25,7 @@ pub use probable_bugs::probable_bug_diagnostics;
 pub use redundancy::{redundancy_fixes, RedundancyFix};
 pub use spring::config_file_diagnostics;
 pub use suppress::suppression_key;
+pub use typeck::{return_type_compatible, wider_checked_exception};
 mod annotation_targets;
 mod annotation_use;
 mod arrays;

@@ -4247,7 +4247,7 @@ fn inherited_implementation_problem(
 
 /// 覆写方法的返回类型和被覆写方法（代换之后）的返回类型是否兼容（JLS §8.4.8.3）。说不准时
 /// 返回 `true`。`exact` 表示两个方法的签名相同（不是靠擦除才覆写等价的）。
-fn return_type_compatible(
+pub fn return_type_compatible(
     db: &dyn Db,
     platform: hir::Platform,
     own: &Ty,
@@ -4323,7 +4323,7 @@ fn ty_hierarchy_is_resolved(db: &dyn Db, ty: &Ty) -> bool {
 /// 覆写方法声明的 `throws` 里确定不合法的第一个受检异常（JLS §8.4.8.3）：每个受检异常都必须
 /// 是某个被覆写方法声明的异常（代换之后）的子类型，非受检异常不受限制。含有解析不出来的类型、
 /// 类型变量，或者继承链不完整时返回 `None`（说不准，不报）。
-fn wider_checked_exception(
+pub fn wider_checked_exception(
     db: &dyn Db,
     platform: hir::Platform,
     own: &[Ty],
