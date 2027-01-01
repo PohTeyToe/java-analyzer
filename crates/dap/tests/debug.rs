@@ -4844,6 +4844,185 @@ public class Loop {
     std::fs::remove_dir_all(&dir).ok();
 }
 
+#[test]
+fn top_frame_actions_return_or_throw_in_the_suspended_thread() {
+    let jdk = require_jdk!();
+    let dir = temp_dir("frame-actions");
+    let source = dir.join("src/Exit.java");
+    write(
+        &source,
+        r#"public class Exit {
+    static String trace = "";
+    static int work(int n) {
+        try {
+            trace += "body";
+            return -1;
+        } finally { trace += "finally"; }
+    }
+    static CharSequence text() {
+        return "original";
+    }
+    static void finish() {
+        trace += "end";
+    }
+    static int one() {
+        return 1;
+    }
+    public static void main(String[] args) {
+        int result = work(7);
+        CharSequence s = text();
+        finish();
+        try { trace += ":" + one(); }
+        catch (IllegalStateException e) { trace += ":" + e.getMessage(); }
+        System.out.println(result + ":" + s + ":" + trace);
+    }
+}"#,
+    );
+    let out = dir.join("out");
+    javac(&jdk, &out, &[&source]);
+    let mut client = Client::start();
+    client.request(
+        "launch",
+        json!({
+            "mainClass": "Exit", "projectRoot": dir, "classPaths": [out], "javaExec": java(&jdk),
+        }),
+    );
+    client.wait_event("initialized");
+    client.request(
+        "setBreakpoints",
+        json!({"source": {"path": source}, "breakpoints": [
+            {"line": 5}, {"line": 10, "suspendPolicy": "thread"}, {"line": 13}, {"line": 16}
+        ]}),
+    );
+    client.request("configurationDone", json!({}));
+    let thread = client.wait_stopped("breakpoint");
+    let stack = client.request("stackTrace", json!({"threadId": thread}));
+    let top = &stack["stackFrames"][0];
+    let caller = &stack["stackFrames"][1];
+    assert_eq!(top["forceReturnType"], "int");
+    let can_throw = jdk_version(&jdk) >= 17;
+    assert_eq!(
+        top.get("canThrowException"),
+        can_throw.then_some(&Value::Bool(true))
+    );
+    assert!(caller["forceReturnType"].is_null() && caller["canThrowException"].is_null());
+    for (command, frame, expression) in [
+        ("forceReturn", caller, "0"),
+        ("throwException", caller, "new Error()"),
+        ("forceReturn", top, "n +"),
+        ("forceReturn", top, "true"),
+        ("throwException", top, "null"),
+        ("throwException", top, "\"wrong\""),
+    ] {
+        let reply = client.response(
+            command,
+            json!({"frameId": frame["id"], "expression": expression}),
+        );
+        assert_eq!(reply["success"], false, "{reply}");
+    }
+    let args = json!({"frameId": top["id"], "expression": "n * 6"});
+    assert_eq!(
+        client.request("forceReturn", args.clone())["allThreadsContinued"],
+        true
+    );
+
+    client.wait_stopped("breakpoint");
+    assert_eq!(client.response("forceReturn", args)["success"], false);
+    let (frame, _, _, _) = client.top_frame(thread);
+    assert_eq!(
+        client.response(
+            "forceReturn",
+            json!({"frameId": frame, "expression": "new Object()"})
+        )["success"],
+        false
+    );
+    let returned = client.request(
+        "forceReturn",
+        json!({"frameId": frame, "expression": "\"ok\""}),
+    );
+    assert_eq!(returned["allThreadsContinued"], false);
+
+    client.wait_stopped("breakpoint");
+    let stack = client.request("stackTrace", json!({"threadId": thread}));
+    let top = &stack["stackFrames"][0];
+    assert_eq!(top["forceReturnType"], "void");
+    assert_eq!(
+        client.response(
+            "forceReturn",
+            json!({"frameId": top["id"], "expression": "1"})
+        )["success"],
+        false
+    );
+    client.request(
+        "forceReturn",
+        json!({"frameId": top["id"], "expression": null}),
+    );
+
+    client.wait_stopped("breakpoint");
+    let (frame, _, _, _) = client.top_frame(thread);
+    let reply = client.response(
+        "throwException",
+        json!({"frameId": frame, "expression": "new IllegalStateException(\"boom\")"}),
+    );
+    if can_throw {
+        assert_eq!(reply["success"], true, "{reply}");
+        client.wait_output("42:ok::boom");
+    } else {
+        assert_eq!(reply["success"], false, "{reply}");
+        assert!(reply["message"].as_str().unwrap().contains("17"), "{reply}");
+        client.request("continue", json!({"threadId": thread}));
+        client.wait_output("42:ok::1");
+    }
+    client.finish();
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn top_frame_actions_leave_a_collected_return_value_untouched() {
+    let jdk = require_jdk!();
+    let dir = temp_dir("collected-return");
+    let source = dir.join("src/Collected.java");
+    write(
+        &source,
+        r#"public class Collected {
+    static Object value() {
+        return "original";
+    }
+    public static void main(String[] args) {
+        System.out.println(value());
+    }
+}"#,
+    );
+    let out = dir.join("out");
+    javac(&jdk, &out, &[&source]);
+    let (child, port) = spawn_suspended(&jdk, &out, "Collected");
+    let proxy = JdwpProxy::start(port);
+    let mut client = Client::start();
+    client.request(
+        "attach",
+        json!({"hostName": "127.0.0.1", "port": proxy.port, "projectRoot": dir}),
+    );
+    client.wait_event("initialized");
+    client.request("setBreakpoints", json!({"source": {"path": source}, "breakpoints": [{"line": 3, "suspendPolicy": "thread"}]}));
+    client.request("configurationDone", json!({}));
+    let thread = client.wait_stopped("breakpoint");
+    let (frame, _, _, _) = client.top_frame(thread);
+    proxy.reject_pins.store(true, Ordering::SeqCst);
+    let reply = client.response(
+        "forceReturn",
+        json!({"frameId": frame, "expression": "\"new value\""}),
+    );
+    if reply["success"] == false {
+        client.request("continue", json!({"threadId": thread}));
+    }
+    client.wait_event("terminated");
+    client.finish();
+    let output = child.wait_with_output().unwrap();
+    assert_eq!(reply["success"], false, "{reply}");
+    assert_eq!(String::from_utf8_lossy(&output.stdout).trim(), "original");
+    std::fs::remove_dir_all(&dir).ok();
+}
+
 /// `restartFrame`：弹出栈帧后停在方法开头，参数不变；线程最底下的帧不能重新开始。
 #[test]
 fn restart_frame_stops_at_the_start_of_the_method() {
@@ -6414,6 +6593,7 @@ const JDWP_HEADER_LEN: usize = 11;
 /// 转发 JDWP 的本地代理：适配器连它，它连目标 JVM。可以扣住目标发来的复合事件包，
 /// 由测试决定什么时候按顺序放行，用来复现“事件在 continue 之后才送到适配器”的时序。
 struct JdwpProxy {
+    reject_pins: Arc<AtomicBool>,
     port: u16,
     hold: Arc<AtomicBool>,
     /// 每扣住一个包发一条：是不是异常事件
@@ -6432,6 +6612,8 @@ impl JdwpProxy {
         let (arrivals_tx, arrivals) = crossbeam_channel::unbounded();
         let (releases, releases_rx) = crossbeam_channel::unbounded();
         let hold_flag = Arc::clone(&hold);
+        let reject_pins = Arc::new(AtomicBool::new(false));
+        let reject = reject_pins.clone();
         let exception_requests = Arc::new(AtomicI64::new(0));
         let requests = Arc::clone(&exception_requests);
         std::thread::spawn(move || {
@@ -6453,6 +6635,15 @@ impl JdwpProxy {
                     return;
                 }
                 while let Ok(packet) = read_jdwp_packet(&mut from) {
+                    // 模拟 DisableCollection 到达前对象已被回收（INVALID_OBJECT）。
+                    if packet[9..11] == [9, 7] && reject.load(Ordering::SeqCst) {
+                        let mut reply = [0, 0, 0, 11, 0, 0, 0, 0, 0x80, 0, 20];
+                        reply[4..8].copy_from_slice(&packet[4..8]);
+                        if from.get_mut().write_all(&reply).is_err() {
+                            return;
+                        }
+                        continue;
+                    }
                     // EventRequest（命令集 15）的 Set（1）和 Clear（2），内容都以事件种类开头；异常是 4
                     match (packet[9], packet[10], packet.get(JDWP_HEADER_LEN)) {
                         (15, 1, Some(&4)) => requests.fetch_add(1, Ordering::SeqCst),
@@ -6468,6 +6659,7 @@ impl JdwpProxy {
             forward_events(jvm, adapter, hold_flag, arrivals_tx, releases_rx);
         });
         JdwpProxy {
+            reject_pins,
             port,
             hold,
             arrivals,
