@@ -6,7 +6,12 @@ use std::{
     fs::File,
     io::{self, Write},
     path::{Component, Path, PathBuf},
-    sync::Arc,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    },
+    thread,
+    time::{Duration, Instant},
 };
 
 use anyhow::Context;
@@ -39,6 +44,49 @@ fn note(text: &str) {
     let _ = writeln!(io::stderr(), "{text}");
 }
 
+/// 导入这么多秒之后还没有完成时，往标准错误写一行提示。
+const NOTICE_AFTER: Duration = Duration::from_secs(2);
+
+/// 导入期间的提示：一次运行最多一行，导入结束得早就没有。
+struct ImportNotice {
+    done: Arc<AtomicBool>,
+    watcher: Option<thread::JoinHandle<()>>,
+}
+
+impl ImportNotice {
+    fn new() -> ImportNotice {
+        let done = Arc::new(AtomicBool::new(false));
+        let watcher = {
+            let done = Arc::clone(&done);
+            thread::spawn(move || {
+                let deadline = Instant::now() + NOTICE_AFTER;
+                while Instant::now() < deadline {
+                    thread::park_timeout(deadline - Instant::now());
+                }
+                if !done.load(Ordering::Relaxed) {
+                    note(base_db::trs!(
+                        "正在导入工程（可能会运行 Maven 或 Gradle）",
+                        "importing the project (this may run Maven or Gradle)"
+                    ));
+                }
+            })
+        };
+        ImportNotice {
+            done,
+            watcher: Some(watcher),
+        }
+    }
+}
+
+impl Drop for ImportNotice {
+    fn drop(&mut self) {
+        self.done.store(true, Ordering::Relaxed);
+        if let Some(watcher) = self.watcher.take() {
+            watcher.thread().unpark();
+        }
+    }
+}
+
 fn run(args: &[OsString]) -> anyhow::Result<i32> {
     if let Some(option) = args
         .iter()
@@ -61,6 +109,7 @@ fn run(args: &[OsString]) -> anyhow::Result<i32> {
     if targets.is_empty() {
         return Ok(2);
     }
+    let notice = ImportNotice::new();
     let (all, mut project) = loop {
         let wanted = roots_to_import(&targets);
         let project = project_model::load_projects(&wanted, &LoadOptions::default());
@@ -71,6 +120,7 @@ fn run(args: &[OsString]) -> anyhow::Result<i32> {
             break (wanted, project);
         }
     };
+    drop(notice);
     let mut named = HashSet::new();
     for target in &targets {
         for (_, problem) in target
@@ -224,6 +274,13 @@ fn run(args: &[OsString]) -> anyhow::Result<i32> {
         let relative = dir.and_then(|dir| path.strip_prefix(dir).ok());
         relative.unwrap_or(path).to_path_buf()
     };
+    let wanted = |path: &Path| whole || chosen.contains(path);
+    // 没有模块因为依赖不完整而留下时，和 `files` 一样多
+    let total = workspace
+        .file_kinds
+        .iter()
+        .filter(|(file, _)| wanted(workspace.vfs.file_path(*file)))
+        .count();
     let mut files: Vec<(PathBuf, ide::FileId)> = workspace
         .file_kinds
         .iter()
@@ -231,7 +288,7 @@ fn run(args: &[OsString]) -> anyhow::Result<i32> {
             !matches!(kind, FileKind::Workspace { module: Some(module), .. } if skipped.contains(module))
         })
         .map(|(file, _)| (workspace.vfs.file_path(*file), *file))
-        .filter(|(path, _)| whole || chosen.contains(*path))
+        .filter(|(path, _)| wanted(path))
         .map(|(path, file)| (shown(path), file))
         .collect();
     files.sort();
@@ -266,13 +323,39 @@ fn run(args: &[OsString]) -> anyhow::Result<i32> {
                     diagnostic.message.replace('\n', " ")
                 )
             });
-            let failed = diagnostics.iter().any(|d| d.severity == Severity::Error);
-            Ok((lines.collect::<String>(), failed))
+            let errors = diagnostics
+                .iter()
+                .filter(|diagnostic| diagnostic.severity == Severity::Error)
+                .count();
+            Ok((
+                lines.collect::<String>(),
+                errors > 0,
+                errors,
+                diagnostics.len() - errors,
+            ))
         })
-        .collect::<anyhow::Result<Vec<(String, bool)>>>()?;
-    for (lines, failed) in reports {
+        .collect::<anyhow::Result<Vec<(String, bool, usize, usize)>>>()?;
+    let mut errors = 0;
+    let mut warnings = 0;
+    for (lines, failed, file_errors, file_warnings) in reports {
         let _ = io::stdout().write_all(lines.as_bytes());
+        errors += file_errors;
+        warnings += file_warnings;
         code = code.max(failed.into());
+    }
+    let checked = files.len();
+    if checked > 0 {
+        if checked < total {
+            note(&base_db::tr!(
+                "已检查 {checked}/{total} 个文件：{errors} 个错误，{warnings} 个警告",
+                "checked {checked} of {total} files: {errors} errors, {warnings} warnings"
+            ));
+        } else {
+            note(&base_db::tr!(
+                "已检查 {checked} 个文件：{errors} 个错误，{warnings} 个警告",
+                "checked {checked} files: {errors} errors, {warnings} warnings"
+            ));
+        }
     }
     Ok(code)
 }

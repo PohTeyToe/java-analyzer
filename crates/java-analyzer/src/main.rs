@@ -217,7 +217,7 @@ fn main() {
     tune_allocator();
     // 日志只能写到 stderr：stdout 是 LSP / DAP 的传输通道
     let filter = std::env::var("JA_LOG").unwrap_or_else(|_| {
-        // `check` 自己说明导入的问题，每次运行的输出要相同
+        // `check` 自己说明导入的问题，tracing 日志只会重复它们
         let is_check = std::env::args_os().nth(1).is_some_and(|arg| arg == "check");
         if is_check { "error" } else { "warn" }.to_owned()
     });
@@ -234,12 +234,9 @@ fn main() {
         .skip(1)
         .map(|arg| arg.to_string_lossy().into_owned())
         .collect();
-    // 调试适配器多半由图形界面的编辑器启动，拿不到 locale 环境变量：这时在 `initialize` 之前用英文
-    let fallback = match args.first().map(String::as_str) {
-        Some("dap") => base_db::Lang::En,
-        _ => base_db::Lang::Zh,
-    };
-    base_db::set_default_lang(lang_from_env(fallback));
+    // 没有 locale 环境变量时命令行输出用英文；语言服务器和调试适配器在 `initialize` 时
+    // 按客户端的 `locale` 再定一次
+    base_db::set_default_lang(lang_from_env(base_db::Lang::En));
     if let [command, rest @ ..] = &args[..] {
         let wants_help = rest.iter().any(|arg| arg == "--help" || arg == "-h");
         if wants_help && !command.starts_with('-') {
